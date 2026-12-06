@@ -156,7 +156,11 @@ class TestEndToEnd(ServerTestCase):
         self.assertEqual(parts["cindy-p3"]["offset_source"], "chained")
 
         self.call("/api/align/suggest", {"reference_part_id": "nope"}, expect=404)
-        sugg = self.call("/api/align/suggest", {"reference_part_id": "cindy-p1"})["suggestions"]
+        resp = self.call("/api/align/suggest", {"reference_part_id": "cindy-p1"})
+        sugg = resp["suggestions"]
+        self.assertEqual(resp["reference_part_id"], "cindy-p1")
+        self.assertFalse(resp["auto_picked"])
+        self.assertIsInstance(resp["warnings"], list)
         self.assertTrue(sugg)
         chosen = [x for x in sugg if x["method"] == "transcript" and x["offset"] is not None and x["confidence"] >= 0.5]
         self.assertTrue(chosen)

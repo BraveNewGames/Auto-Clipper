@@ -345,7 +345,8 @@ class App:
             ref = (body or {}).get("reference_part_id") or None
             if ref is not None and _part(s, ref) is None:
                 raise ApiError(f"Unknown reference part {ref}", 404)
-            sugg = _plain(_mod("autoalign").suggest_offsets(s, reference_part_id=ref))
+            report = _mod("autoalign").suggest_offsets_report(s, reference_part_id=ref)
+            sugg = _plain(report.pop("suggestions"))
             for item in sugg:
                 part = _part(s, item.get("part_id"))
                 if part is not None:
@@ -357,7 +358,9 @@ class App:
                 if ref is not None:
                     rpov = next((p for p in s.povs if ref in p.parts), None)
                     item["matched_label"] = f"{rpov.name if rpov else '?'} part {ref.index}"
-            return {"suggestions": sugg}
+            out = {"suggestions": sugg}
+            out.update(_plain(report))   # reference_part_id, auto_picked, warnings, ...
+            return out
 
     def apply(self, body):
         with self.lock:

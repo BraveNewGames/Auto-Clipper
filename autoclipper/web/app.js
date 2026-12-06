@@ -89,6 +89,7 @@ const state = {
   session: null, coverage: null, reviewers: [],
   pendingCreate: null,
   alignSuggestions: null,
+  alignWarnings: [],
   transcriptQ: "",
   importWarnings: null,
   guide: null,
@@ -350,6 +351,7 @@ function renderRecordings(main) {
           state.alignRef = refSel.value;
           const r = await api("/api/align/suggest", { reference_part_id: refSel.value || null });
           state.alignSuggestions = r.suggestions;
+          state.alignWarnings = r.warnings || [];
           if (!r.suggestions.length) toast("No transcript-based offset suggestions found");
           render();
         }) }, "Suggest offsets from transcripts")),
@@ -436,6 +438,7 @@ function renderAlignSuggestions() {
         applyPayload(r); state.alignSuggestions = null; toast(`Applied ${r.applied} offset(s)`, "ok"); render();
       }) }, "Apply selected")),
     h("div", { class: "muted small" }, "Nothing is applied until you click Apply. Low-confidence suggestions are unchecked; manual offsets are unchecked by default."),
+    ...(state.alignWarnings || []).map((w) => h("div", { class: "warn-text small", style: { marginTop: "4px" } }, w)),
     h("table", { class: "t", style: { marginTop: "6px" } },
       h("thead", null, h("tr", null, ["", "Part", "Current", "Suggested", "Change", "Confidence", "Matches", "Matched with", "Method"].map((x) => h("th", null, x)))),
       h("tbody", null, rows)));
