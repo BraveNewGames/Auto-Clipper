@@ -83,23 +83,39 @@ def _check_segments(manifest, built, start):
             continue
         if row.get("planned_angles") != segment["angles"]:
             _fail("Reopened planned angle map differs from the manifest")
+        full_extents = "multicam_source_start" in row or "multicam_frames" in row
+        lead = max(angle["source_in_frame"] for angle in segment["angles"]) if full_extents else 0
+        if full_extents and (row.get("multicam_source_start") != lead or not row.get("angles")):
+            _fail("Reopened multicam offset or angle readback differs from the manifest")
         for track in ("video", "audio"):
             item = row.get(track)
             if not isinstance(item, dict) or (
                     item.get("record_start"), item.get("record_end"), item.get("duration"), item.get("source_start")
-            ) != (record, record + duration, duration, 0):
+            ) != (record, record + duration, duration, lead):
                 _fail("Reopened track placement differs from the manifest")
         if "angles" not in row:
             _fail("Reopened native angle readback is missing")
         if row["angles"] is not None:
             expected = {Path(angle["mp4_path"]).resolve(): angle for angle in segment["angles"]}
+            origin = min(native["record_start"] for native in row["angles"]) if full_extents else None
+            tail = 0
             for native in row["angles"]:
                 angle = expected.pop(Path(native["path"]).resolve(), None)
-                if (angle is None or native.get("source_start") != angle["source_in_frame"]
-                        or native.get("source_end") not in (angle["source_out_frame"] - 1, angle["source_out_frame"])
-                        or native.get("duration") != duration or native.get("angle_name") != angle["pov_name"]):
+                if angle is None or native.get("angle_name") != angle["pov_name"]:
+                    _fail("Reopened native angle differs from the manifest")
+                if full_extents:
+                    frames = native["duration"]
+                    first = origin + lead - angle["source_in_frame"]
+                    if (native.get("source_start") != 0 or frames < angle["source_out_frame"]
+                            or native.get("source_end") not in (frames - 1, frames)
+                            or native["record_start"] != first or native["record_end"] != first + frames):
+                        _fail("Reopened full-length angle placement differs from the manifest")
+                    tail = max(tail, frames - angle["source_in_frame"])
+                elif (native.get("source_start") != angle["source_in_frame"]
+                      or native.get("source_end") not in (angle["source_out_frame"] - 1, angle["source_out_frame"])
+                      or native.get("duration") != duration):
                     _fail("Reopened native angle readback differs from the manifest")
-            if expected:
+            if expected or (full_extents and row.get("multicam_frames") != lead + tail):
                 _fail("Reopened native angle readback is incomplete")
 
 

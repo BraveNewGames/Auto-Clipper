@@ -321,12 +321,22 @@ def append_reference(pool, timeline, segment, clips):
                 timeline.GetStartFrame() + ref["record_start_frame"], 2, audio_only=True)
 
 
+def multicam_extent(angles_and_frames):
+    """Return the edit's offset and the union of the full aligned sources."""
+    lead = max(angle["source_in_frame"] for angle, _ in angles_and_frames)
+    frames = lead + max(frames - angle["source_in_frame"] for angle, frames in angles_and_frames)
+    return lead, frames
+
+
 def build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps, created=None):
     sources = []
+    extents = []
     for angle in segment["angles"]:
         clip = clips[Path(angle["mp4_path"]).resolve()]
         first, last = angle["source_in_frame"], angle["source_out_frame"]
-        require(int(clip.GetClipProperty("Frames")) >= last, f"Source range exceeds media for {angle['part_id']}")
+        frames = int(clip.GetClipProperty("Frames"))
+        extents.append((angle, frames))
+        require(frames >= last, f"Source range exceeds media for {angle['part_id']}")
         sources.append((clip, first, last - 1, angle["part_id"]))
 
     modified = []
@@ -347,7 +357,7 @@ def build_segment(resolve, project, pool, timeline, segment, multicam_name, clip
             "angleSyncMode": resolve.MULTICAM_ANGLE_SYNC_IN,
             "angleNameMode": resolve.MULTICAM_ANGLE_NAME_CLIP,
             "multicamAudioMode": resolve.MULTICAM_AUDIO_SOURCE,
-            "useFullClipExtents": False,
+            "useFullClipExtents": True,
             "createBinForSourceClips": False,
         })
     except BaseException as original:
@@ -358,19 +368,18 @@ def build_segment(resolve, project, pool, timeline, segment, multicam_name, clip
             original.cleanup_failures = [*getattr(original, "cleanup_failures", []), restore_error]
         raise
     else:
+        if created is not None and items:
+            created.extend(items)
         restore_source_marks(modified)
-    if created is not None and items:
-        created.extend(items)
     require(items and len(items) == 1, f"Resolve did not create one multicam for {multicam_name}")
     multicam = items[0]
     length = segment["duration_frames"]
-    require(multicam.GetClipProperty("Type") == "Multicam" and int(multicam.GetClipProperty("Frames")) == length,
-            f"Unexpected multicam type or length for {multicam_name}")
+    lead, _, _ = read_multicam(multicam, segment, expected_extent=multicam_extent(extents))
     require(project.SetCurrentTimeline(timeline), "Could not activate the export timeline")
     offset = segment["record_start_frame"]
     record = timeline.GetStartFrame() + offset
     audio = segment.get("audio_angle")
-    append_clip(pool, multicam, 0, length, record, 1, with_audio=audio is None)
+    append_clip(pool, multicam, lead, lead + length, record, 1, with_audio=audio is None)
     if audio is not None:
         source = clips[Path(audio["mp4_path"]).resolve()]
         require(int(source.GetClipProperty("Frames")) >= audio["source_out_frame"],
@@ -435,26 +444,47 @@ def restore_source_marks(modified):
     require(not failures, f"Could not restore source marks: {', '.join(failures)}")
 
 
-def read_angles(multicam, segment):
+def read_multicam(multicam, segment, *, expected_extent=None):
+    name = multicam.GetName()
+    reported = multicam.GetClipProperty("Frames")
+    require(multicam.GetClipProperty("Type") == "Multicam" and str(reported).isdigit(),
+            f"Invalid multicam type or frame count for {name}: {reported!r}")
+    if expected_extent is not None:
+        require(int(reported) == expected_extent[1],
+                f"Multicam {name} has {reported} frames; expected {expected_extent[1]}")
     timeline = multicam.GetTimeline()
-    if not timeline:
-        return None  # Stage 1 could only verify these in the Resolve UI.
+    require(timeline, f"Resolve did not expose the inner timeline for {name}. "
+            f"Parent duration ({reported} frames) cannot verify angle alignment or the edit offset.")
     expected = {Path(angle["mp4_path"]).resolve(): angle for angle in segment["angles"]}
-    require(timeline.GetTrackCount("video") == len(expected), "Multicam angle count differs from manifest")
+    require(timeline.GetTrackCount("video") == len(expected), f"Multicam angle count differs for {name}")
     rows = []
+    extents = []
     for index in range(1, len(expected) + 1):
         items = timeline.GetItemListInTrack("video", index)
-        require(items and len(items) == 1, "Expected one source item per angle")
-        row = read_item(items[0])
+        require(items and len(items) == 1, f"Expected one source item per angle in {name}")
+        item = items[0]
+        row = read_item(item)
         angle = expected.pop(Path(row["path"]).resolve(), None)
-        require(angle and row["source_start"] == angle["source_in_frame"]
-                and row["source_end"] in (angle["source_out_frame"] - 1, angle["source_out_frame"])
-                and row["duration"] == segment["duration_frames"]
-                and row["record_start"] == timeline.GetStartFrame(), "Multicam angle differs from manifest")
+        require(angle, f"Unexpected angle media in {name}: {row['path']}")
+        frames = int(item.GetMediaPoolItem().GetClipProperty("Frames"))
         row["angle_name"] = timeline.GetTrackName("video", index)
-        require(row["angle_name"] == angle["pov_name"], "Multicam angle name differs from manifest")
+        extents.append((angle, frames))
         rows.append(row)
-    return rows
+
+    lead, frames = multicam_extent(extents)
+    require(int(reported) == frames and (expected_extent is None or expected_extent == (lead, frames)),
+            f"Multicam {name} extent differs: expected lead {lead}, duration {frames}; reported {reported}")
+    origin = timeline.GetStartFrame()
+    for row, (angle, source_frames) in zip(rows, extents):
+        record = origin + lead - angle["source_in_frame"]
+        require(angle["source_out_frame"] <= source_frames
+                and row["source_start"] == 0 and row["source_end"] in (source_frames - 1, source_frames)
+                and row["duration"] == source_frames
+                and row["record_start"] == record and row["record_end"] == record + source_frames
+                and row["angle_name"] == angle["pov_name"],
+                f"Multicam {name} angle {angle['pov_name']} differs: expected full {source_frames} frames "
+                f"at record frame {record}, read {row}")
+    return lead, frames, rows
 
 
 def reference_xml_matches(timeline, ref, record_start, length):
@@ -537,14 +567,16 @@ def read_export(timeline, segments, names, placeholders=None):
         video, audio = next(videos), next(audios)
         multicam = video.GetMediaPoolItem()
         selected_audio = segment.get("audio_angle")
+        lead, frames, angles = read_multicam(multicam, segment)
         for item in (video,) if selected_audio is not None else (video, audio):
             media = item.GetMediaPoolItem()
+            source_start = item.GetSourceStartFrame()
             require(media and media.GetUniqueId() == multicam.GetUniqueId() and media.GetName() == name
                     and media.GetClipProperty("Type") == "Multicam"
-                    and int(media.GetClipProperty("Frames")) == length
+                    and int(media.GetClipProperty("Frames")) == frames
                     and item.GetStart() == start and item.GetEnd() == start + length
-                    and item.GetDuration() == length and item.GetSourceStartFrame() == 0,
-                    f"Parent media or record range differs for {name}")
+                    and item.GetDuration() == length and source_start == lead,
+                    f"Parent range differs for {name}: expected source start {lead}, got {source_start}")
         if selected_audio is not None:
             actual = read_item(audio)
             media_item = audio.GetMediaPoolItem()
@@ -598,7 +630,7 @@ def read_export(timeline, segments, names, placeholders=None):
         rows.append({
             **marker, **timing, "multicam": name, "record_start_frame": start, "duration_frames": length,
             "video": read_item(video), "audio": read_item(audio), "audio_mapping": audio_mapping,
-            "angles": read_angles(multicam, segment),
+            "angles": angles, "multicam_source_start": lead, "multicam_frames": frames,
             "planned_angles": segment["angles"], "unavailable": segment["unavailable"],
             **({"reference_audio": reference_row} if has_reference else {}),
         })
@@ -632,10 +664,7 @@ def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=Fals
         result["limitations"] = [
             "Added to the open project and verified from the live project after saving; it was not closed or reopened.",
             "Source audio provides one switchable owner-mic pair. Game audio is not identified by manifest v1.",
-            "Reported source handles are not included in the marked multicam extents.",
-        ] + (["Resolve did not expose the internal angle timeline. Verify angle names, switching and "
-              "segment-specific trims for repeated source media in the UI."]
-             if any(row["angles"] is None for row in result["segments"] if "angles" in row) else [])
+        ]
         return result
     mapped_director = manifest.get("mode") in {"director_review", "director_edit_plan"}
     if not mapped_director:
@@ -741,11 +770,7 @@ def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=Fals
     rows = read_export(timeline, segments, names, slates)
     limitations = [
         "Source audio provides one switchable owner-mic pair. Game audio is not identified by manifest v1.",
-        "Reported source handles are not included in the marked multicam extents.",
     ]
-    if any(row["angles"] is None for row in rows):
-        limitations.append("Resolve did not expose the internal angle timeline. Verify angle names, switching and "
-                           "segment-specific trims for repeated source media in the UI.")
     identity = {}
     if name.startswith(DIRECTOR_TEST_PREFIX):
         identity = {"project_id": require(reopened.GetUniqueId(), "Missing project ID"),
