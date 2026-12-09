@@ -14,7 +14,7 @@ from tempfile import mkdtemp
 
 from .resolve_builder import (EXPORT_PREFIX, REFERENCE_TRACK_NAME, START_TIMECODE, append_reference,
                               build_placeholder, build_segment, import_one_reference, import_sources,
-                              read_export, render_placeholder, stereo_channels, validate_manifest)
+                              multicam_source_frames, read_export, render_placeholder, stereo_channels, validate_manifest)
 from .resolve_manifest import verify_source_media_identity
 from .resolve_stage1 import require
 
@@ -192,7 +192,8 @@ def build_into_open_project(manifest, resolve, manager, media, slates, timeline_
             elif segment.get("kind") == "placeholder":
                 build_placeholder(project, pool, timeline, segment, slates[segment["segment_id"]],
                                   created=created["clips"])
-        read_export(timeline, segments, names, slates)
+        source_frames = multicam_source_frames(clips)
+        read_export(timeline, segments, names, slates, resolve=resolve, fps=fps, source_frames=source_frames)
         require(still_active(), "The open project is no longer active")
         require(manager.SaveProject(), f"Could not save {project_name}")
         require(still_active(), "The open project changed after saving")
@@ -208,7 +209,7 @@ def build_into_open_project(manifest, resolve, manager, media, slates, timeline_
                 and Fraction(found.GetSettings()["timelineFrameRate"]) == fps,
                 "New timeline name, ID or frame rate differs")
         require(project.SetCurrentTimeline(found), "Could not activate the new timeline")
-        rows = read_export(found, segments, names, slates)
+        rows = read_export(found, segments, names, slates, resolve=resolve, fps=fps, source_frames=source_frames)
         sources = []
         for path, binding in media.items():
             clip = clips[path]

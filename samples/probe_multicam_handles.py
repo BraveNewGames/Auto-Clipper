@@ -5,12 +5,14 @@ import json
 import shutil
 import subprocess
 from datetime import datetime
+from xml.etree import ElementTree as ET
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import patch
 
 from autoclipper import resolve_builder as builder
 from autoclipper.media import FFMPEG_BIN
+from autoclipper.resolve_multicam_xml import export_fcpxml, verify_multicam_xml
 from autoclipper.resolve_stage1 import append_clip, read_item, require
 
 
@@ -65,54 +67,106 @@ def manifest_for(folder):
             "fps": FPS, "blockers": [], "segments": segments}
 
 
-def probe(resolve, pool, timeline, segment, clips, folder):
-    """Create an independent probe clip inside the builder's new scratch project."""
-    marks = []
-    sources = []
-    try:
-        for angle in segment["angles"]:
-            clip = clips[Path(angle["mp4_path"]).resolve()]
-            marks.append((clip, clip.GetMarkInOut(), angle["part_id"]))
-            sources.append(clip)
-            first, last = angle["source_in_frame"], angle["source_out_frame"] - 1
-            require(clip.SetMarkInOut(first, last), "Probe could not set source marks")
-            observed = clip.GetMarkInOut()
-            require(observed.get("video") == observed.get("audio") == {"in": first, "out": last},
-                    "Probe source marks differ")
-        items = pool.CreateMulticamClip(sources, {
-            "name": "Full extents diagnostic", "startTimecode": builder.START_TIMECODE, "frameRate": FPS,
-            "angleSyncMode": resolve.MULTICAM_ANGLE_SYNC_IN,
-            "angleNameMode": resolve.MULTICAM_ANGLE_NAME_CLIP,
-            "multicamAudioMode": resolve.MULTICAM_AUDIO_SOURCE,
-            "useFullClipExtents": True, "createBinForSourceClips": False,
-        })
-    finally:
-        builder.restore_source_marks(marks)
-    require(items and len(items) == 1, "Probe expected one multicam")
-    multicam = items[0]
-    frames = multicam.GetClipProperty("Frames")
-    inner = multicam.GetTimeline()
-    print(f"Probe expected offset 48 and duration 96. Parent reports {frames} frames.", flush=True)
-    if inner:
-        for index in range(1, inner.GetTrackCount("video") + 1):
-            print(json.dumps({"track": inner.GetTrackName("video", index), "origin": inner.GetStartFrame(),
-                              "items": [read_item(item) for item in inner.GetItemListInTrack("video", index) or []]}))
-    try:
-        builder.read_multicam(multicam, segment, expected_extent=(48, 96))
-    except RuntimeError:
-        # This diagnostic placement starts at the media's first frame. It never
-        # claims to be a synced edit. Leave it in scratch for owner inspection.
-        if str(frames).isdigit() and int(frames) > 0:
-            append_clip(pool, multicam, 0, int(frames), timeline.GetStartFrame(), 1)
-            for version in ("EXPORT_FCPXML_1_10", "EXPORT_FCPXML_1_9", "EXPORT_FCPXML_1_8", "EXPORT_FCP_7_XML"):
-                export_format = getattr(resolve, version, None)
-                target = folder / (version + (".fcpxml" if "FCPXML" in version else ".xml"))
-                if export_format is not None and timeline.Export(str(target), export_format, resolve.EXPORT_NONE):
-                    print(f"Diagnostic export for manual inspection: {target}", flush=True)
-                    break
-        raise
-    require(pool.DeleteClips([multicam]), "Could not remove probe clip from the new scratch project's media pool")
+class ProbeCleanupError(Exception):
+    """The real builder must not proceed if diagnostic cleanup was incomplete."""
 
+
+def probe(resolve, project, pool, timeline, segment, clips, folder, *, full_extents):
+    """Capture the raw diagnostic readings before checking the full-extents hypothesis."""
+    label = "Full extents" if full_extents else "Equal margins"
+    diagnostic = require(pool.CreateEmptyTimeline(f"{label} diagnostic", builder.START_TIMECODE),
+                         f"Could not create {label} diagnostic timeline")
+    items = []
+    try:
+        require(project.SetCurrentTimeline(diagnostic), f"Could not select {label} diagnostic timeline")
+        angles = segment["angles"]
+        source_frames = builder.multicam_source_frames(clips)
+        lead, extent = builder.multicam_extent(
+            [(angle, source_frames[Path(angle["mp4_path"]).resolve()]) for angle in angles])
+        before = min(angle["handle_before_frames"] for angle in angles)
+        after = min(angle["handle_after_frames"] for angle in angles)
+        length = segment["duration_frames"]
+        expected_start = lead if full_extents else before
+        expected_frames = extent if full_extents else before + length + after
+        marks = []
+        sources = []
+        try:
+            for angle in angles:
+                clip = clips[Path(angle["mp4_path"]).resolve()]
+                original = clip.GetMarkInOut()
+                require(isinstance(original, dict), f"Probe could not read source marks for {angle['part_id']}")
+                marks.append((clip, original, angle["part_id"]))
+                sources.append(clip)
+                first, last = angle["source_in_frame"], angle["source_out_frame"] - 1
+                if not full_extents:
+                    first -= before
+                    last += after
+                require(clip.SetMarkInOut(first, last), "Probe could not set source marks")
+                observed = clip.GetMarkInOut()
+                require(observed.get("video") == observed.get("audio") == {"in": first, "out": last},
+                        "Probe source marks differ")
+            items = pool.CreateMulticamClip(sources, {
+                "name": label, "startTimecode": builder.START_TIMECODE, "frameRate": FPS,
+                "angleSyncMode": resolve.MULTICAM_ANGLE_SYNC_IN,
+                "angleNameMode": resolve.MULTICAM_ANGLE_NAME_CLIP,
+                "multicamAudioMode": resolve.MULTICAM_AUDIO_SOURCE,
+                "useFullClipExtents": full_extents, "createBinForSourceClips": False,
+            }) or []
+        finally:
+            try:
+                builder.restore_source_marks(marks)
+            except RuntimeError as exc:
+                raise ProbeCleanupError("Could not restore diagnostic source marks") from exc
+        require(len(items) == 1, f"Expected one {label} multicam")
+        multicam = items[0]
+        frames = multicam.GetClipProperty("Frames")
+        inner = multicam.GetTimeline()
+        print(json.dumps({
+            "probe": label, "GetTimeline": "exposed" if inner else "hidden",
+            "reported_frames": frames, "expected_frames": expected_frames, "expected_source_start": expected_start,
+            "source_frame_counts": {str(path): count for path, count in source_frames.items()},
+            "equal_margins": {"before": before, "after": after},
+            "expected_angles": [{"path": angle["mp4_path"],
+                                 "source_start": 0 if full_extents else angle["source_in_frame"] - before,
+                                 "offset": lead - angle["source_in_frame"] if full_extents else 0,
+                                 "duration": source_frames[Path(angle["mp4_path"]).resolve()] if full_extents
+                                 else expected_frames} for angle in angles],
+        }), flush=True)
+        require(str(frames).isdigit() and int(frames) > 0, f"{label} has no readable duration")
+        # A duration mismatch still yields a raw export of the diagnostic clip.
+        # If the requested range cannot fit, capture the entire clip from frame zero.
+        fits = expected_start + length <= int(frames)
+        first, last = (expected_start, expected_start + length) if fits else (0, int(frames))
+        append_clip(pool, multicam, first, last, diagnostic.GetStartFrame(), 1, with_audio=True)
+        for kind in ("video", "audio"):
+            item, = diagnostic.GetItemListInTrack(kind, 1)
+            print(json.dumps({"probe": label, "track": kind, "append_start": first,
+                              "append_end": last, "observed": read_item(item)}), flush=True)
+        raw_folder = folder / label.replace(" ", "-").lower()
+        raw_folder.mkdir()
+        path = export_fcpxml(resolve, diagnostic, raw_folder)
+        print(f"{label} raw FCPXML: {path}", flush=True)
+        if inner:
+            for index in range(1, inner.GetTrackCount("video") + 1):
+                print(json.dumps({"track": inner.GetTrackName("video", index), "origin": inner.GetStartFrame(),
+                                  "items": [read_item(item) for item in inner.GetItemListInTrack("video", index) or []]}))
+        if full_extents:
+            builder.read_multicam(multicam, segment, source_frames=source_frames)
+            verify_multicam_xml(ET.parse(path).getroot(), FPS, segment, label, lead, source_frames)
+            for kind in ("video", "audio"):
+                item, = diagnostic.GetItemListInTrack(kind, 1)
+                observed = item.GetSourceStartFrame()
+                require(observed in (lead, lead - 1), f"{label} {kind} getter differs: {observed}")
+            print("Full-extents diagnostic agrees with the expected layout.", flush=True)
+    finally:
+        # These are objects created by this call in the newly created project.
+        try:
+            require(project.SetCurrentTimeline(timeline), "Could not return to the scratch build timeline")
+            require(pool.DeleteTimelines([diagnostic]), f"Could not clean up {label} diagnostic timeline")
+            if items:
+                require(pool.DeleteClips(items), f"Could not clean up {label} diagnostic multicam")
+        except RuntimeError as exc:
+            raise ProbeCleanupError(str(exc)) from exc
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -137,7 +191,23 @@ def main():
             require(builder.project_is_active(resolve.GetProjectManager(), project, name)
                     and project.SetCurrentTimeline(timeline),
                     "Probe requires its own new scratch project and timeline")
-            probe(resolve, pool, timeline, segment, clips, folder)
+            # Use an interior edit for the diagnostic so the equal-margin case
+            # has room to measure both edges. The real split edit stays intact.
+            diagnostic_segment = {
+                **segment, "duration_frames": 12,
+                "angles": [{**angle, "source_out_frame": angle["source_in_frame"] + 12,
+                            "handle_after_frames": angle["handle_after_frames"] + 12}
+                           for angle in segment["angles"]],
+            }
+            try:
+                probe(resolve, project, pool, timeline, diagnostic_segment, clips, folder, full_extents=True)
+            except (RuntimeError, OSError, ET.ParseError, KeyError, ValueError, TypeError) as exc:
+                print(f"Full-extents diagnostic incomplete or mismatched: {exc}", flush=True)
+                try:
+                    probe(resolve, project, pool, timeline, diagnostic_segment, clips, folder, full_extents=False)
+                except (RuntimeError, OSError, ET.ParseError, KeyError, ValueError, TypeError) as fallback_error:
+                    print(f"Equal-margin diagnostic incomplete: {fallback_error}", flush=True)
+            print("Running the real builder against the split edit.", flush=True)
         return original(resolve, project, pool, timeline, segment, multicam_name, clips, fps)
 
     with patch.object(builder, "build_segment", probe_then_build):

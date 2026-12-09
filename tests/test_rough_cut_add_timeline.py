@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from autoclipper.resolve_add_timeline import safe_timeline_name
 from autoclipper.resolve_builder import build_export, main
-from test_resolve_builder import add_fixture_media_mapping, fake_resolve, make_manifest
+from test_resolve_builder import add_fixture_media_mapping, fake_resolve, hide_multicam_timelines, make_manifest
 
 OWNED = "AutoClipper Export synthetic-session 20260101-000000"
 
@@ -336,6 +336,22 @@ class AddTimelineTests(unittest.TestCase):
         self.assertIn(user_item, scene.state["media"])
         self.assertNotIn(user_item, scene.pool.DeleteClips.call_args.args[0])
         self.assertEqual(getattr(caught.exception, "cleanup_failures", []), [])
+
+    def test_rollback_after_hidden_angle_export_mismatch(self):
+        scene = Scene()
+        paths = hide_multicam_timelines(scene.sdk, scene.state, scene.project, [scene.new_timeline],
+                                        failure="angle")
+        with (patch("autoclipper.resolve_multicam_xml.mkdtemp",
+                    side_effect=lambda **kw: tempfile.mkdtemp(dir=self.root, **kw)),
+              self.assertRaisesRegex(RuntimeError, "Angle A differs")):
+            scene.build(rough_manifest(self.root))
+        scene.pool.AppendToTimeline.assert_called()
+        scene.pool.DeleteTimelines.assert_called_once_with([scene.new_timeline])
+        self.assertEqual(scene.timelines, scene.old_timelines)
+        self.assertEqual(scene.state["media"], [])
+        self.assertIs(scene.selected, scene.user_bin)
+        scene.manager.SaveProject.assert_not_called()
+        self.assertTrue(paths[0].is_file())
 
     def test_rollback_deletes_a_failed_segments_multicam_and_new_imports(self):
         scene = Scene()

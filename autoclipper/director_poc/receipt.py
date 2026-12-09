@@ -87,12 +87,18 @@ def _check_segments(manifest, built, start):
         lead = max(angle["source_in_frame"] for angle in segment["angles"]) if full_extents else 0
         if full_extents and (row.get("multicam_source_start") != lead or not row.get("angles")):
             _fail("Reopened multicam offset or angle readback differs from the manifest")
+        evidence = row.get("angle_evidence", "sdk")
+        if full_extents and evidence not in ("sdk", "fcpxml"):
+            _fail("Unrecognized full-length angle evidence")
         for track in ("video", "audio"):
             item = row.get(track)
             if not isinstance(item, dict) or (
                     item.get("record_start"), item.get("record_end"), item.get("duration"), item.get("source_start")
             ) != (record, record + duration, duration, lead):
                 _fail("Reopened track placement differs from the manifest")
+            if "source_start_getter" in item and (
+                    evidence != "fcpxml" or lead <= 0 or item["source_start_getter"] != lead - 1):
+                _fail("Reopened track source start lacks matching FCPXML evidence")
         if "angles" not in row:
             _fail("Reopened native angle readback is missing")
         if row["angles"] is not None:
