@@ -64,7 +64,7 @@ def manifest_for(folder):
         })
         record += end - start
     return {"schema_version": 1, "session_id": "Synthetic full handles",
-            "fps": FPS, "blockers": [], "segments": segments}
+            "fps": FPS, "blockers": [], "warnings": [], "segments": segments}
 
 
 class ProbeCleanupError(Exception):
@@ -184,6 +184,7 @@ def main():
     # default project. The builder refuses a name collision and reloads only
     # the new project it just created and saved.
     name = f"{builder.DIRECTOR_TEST_PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
+    print(f"Requested scratch project: {name}", flush=True)
     original = builder.build_segment
 
     def probe_then_build(resolve, project, pool, timeline, segment, multicam_name, clips, fps):
@@ -210,7 +211,10 @@ def main():
             print("Running the real builder against the split edit.", flush=True)
         return original(resolve, project, pool, timeline, segment, multicam_name, clips, fps)
 
-    with patch.object(builder, "build_segment", probe_then_build):
+    # The Director prefix protects the project-manager entry point. The
+    # companion review receipt is out of scope for this synthetic edit.
+    with (patch.object(builder, "build_segment", probe_then_build),
+          patch("autoclipper.director_poc.receipt.record_review_receipt")):
         print(json.dumps(builder.build_export(manifest, project_name=name), indent=2))
 
 
