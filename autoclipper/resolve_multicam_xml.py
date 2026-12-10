@@ -110,7 +110,10 @@ def verify_multicam_xml(root, fps, segment, name, lead, source_frames):
         angle = expected.pop(path, None)
         require(angle and track.get("name") == angle["pov_name"], f"Unexpected angle name or media in {name}: {path}")
         first = frame_time(source, "start", fps, "0s") - frame_time(asset, "start", fps, "0s")
+        # Resolve FCPXML 1.9 uses zero-relative offsets inside mc-angle.
+        # Only the parent mc-clip start includes the multicam timecode origin.
         record = frame_time(clip, "offset", fps)
+        expected_record = lead - angle["source_in_frame"]
         duration = frame_time(clip, "duration", fps)
         frames = source_frames[path]
         if source is not clip:
@@ -118,9 +121,9 @@ def verify_multicam_xml(root, fps, segment, name, lead, source_frames):
                     and frame_time(source, "duration", fps) == duration,
                     f"Nested video range differs in {name} angle {angle['pov_name']}")
         require(first == 0 and duration == frames
-                and record == origin + lead - angle["source_in_frame"],
+                and record == expected_record,
                 f"Angle {angle['pov_name']} differs in {name}: "
-                f"expected full {frames} frames at {origin + lead - angle['source_in_frame']}, "
+                f"expected full {frames} frames at {expected_record}, "
                 f"exported source start {first}, duration {duration}, offset {record}")
         for gap in track.findall("gap"):
             gap_start = frame_time(gap, "offset", fps)

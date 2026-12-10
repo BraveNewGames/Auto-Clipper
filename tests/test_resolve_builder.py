@@ -9,7 +9,9 @@ from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import Mock, patch
-from xml.etree.ElementTree import Element, ElementTree, SubElement
+from xml.etree.ElementTree import Element, ElementTree, SubElement, fromstring
+
+from autoclipper.resolve_multicam_xml import verify_multicam_xml
 
 from autoclipper.models import Part, POV, Review, Session, Suggestion
 from autoclipper.resolve_builder import (build_export, build_segment, describe_failure, import_reference_sources,
@@ -248,7 +250,7 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
         return [multicam]
 
     def export(target, export_type, _subtype):
-        if export_type != resolve.EXPORT_FCPXML_1_10 or failure == "missing":
+        if export_type != resolve.EXPORT_FCPXML_1_9 or failure == "missing":
             return False
         paths.append(Path(target))
         if failure == "unparseable":
@@ -258,7 +260,7 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
         def seconds(frames):
             return f"{Fraction(frames, 60)}s"
 
-        root = Element("fcpxml", version="1.10")
+        root = Element("fcpxml", version="1.9")
         resources = SubElement(root, "resources")
         project_node = SubElement(root, "project")
         sequence = SubElement(project_node, "sequence", tcStart="3600s")
@@ -267,12 +269,12 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
             media_item = video.GetMediaPoolItem()
             inner = hidden[media_item]
             media = SubElement(resources, "media", id=f"mc{i}")
-            multicam = SubElement(media, "multicam", tcStart="0s")
+            multicam = SubElement(media, "multicam", tcStart="3600s")
             original_start = state["append_starts"][video]
-            SubElement(spine, "mc-clip", ref=f"mc{i}", start=seconds(original_start + (failure == "parent")),
+            SubElement(spine, "mc-clip", ref=f"mc{i}", start=seconds(216000 + original_start + (failure == "parent")),
                        offset=seconds(video.GetStart()), duration=seconds(video.GetDuration()))
             if failure == "linked_audio":
-                spine[-1].set("audioStart", seconds(original_start + 1))
+                spine[-1].set("audioStart", seconds(216000 + original_start + 1))
             if floor_parent:
                 video.GetSourceStartFrame.return_value = original_start - 1
             for index in range(1, inner.GetTrackCount("video") + 1):
@@ -283,6 +285,8 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
                 SubElement(asset, "media-rep", kind="original-media", src=Path(clip.GetClipProperty("File Path")).as_uri())
                 angle = SubElement(multicam, "mc-angle", name=inner.GetTrackName("video", index))
                 start = item.GetStart() - inner.GetStartFrame()
+                if start > 0:
+                    SubElement(angle, "gap", start="3600s", offset="0s", duration=seconds(start))
                 SubElement(angle, "asset-clip", ref=ref, start="0s",
                            offset=seconds(start + (failure == "angle")), duration=seconds(item.GetDuration()))
         ElementTree(root).write(target, encoding="utf-8")
@@ -295,6 +299,29 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
 
 
 class ResolveBuilderTests(unittest.TestCase):
+    def test_resolve_1_9_angle_offsets_are_relative_to_zero_in_both_segments(self):
+        from samples.probe_multicam_handles import manifest_for
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            xml = (Path(__file__).with_name("fixtures") / "multicam_handles_1_9.fcpxml").read_text()
+            source_frames = {}
+            for part, frames in (("A1", 72), ("A2", 120), ("B1", 72)):
+                path = (root / f"{part}.mp4").resolve()
+                xml = xml.replace(f"{part}_URI", path.as_uri())
+                source_frames[path] = frames
+            exported = fromstring(xml)
+            first, second = manifest_for(root)["segments"]
+            for segment, expected in ((first, [("A", 0, 72), ("B", 24, 72)]),
+                                      (second, [("B", 0, 72), ("A", 48, 120)])):
+                rows = verify_multicam_xml(exported, 24, segment, segment["segment_id"], 48, source_frames)
+                self.assertEqual([(row["angle_name"], row["record_start"], row["duration"])
+                                  for row in rows], expected)
+            asset = exported.find(".//mc-angle/asset-clip")
+            asset.set("offset", "3600s")
+            with self.assertRaisesRegex(RuntimeError, "Angle A differs"):
+                verify_multicam_xml(exported, 24, first, "handles-1", 48, source_frames)
+
     def test_hidden_angles_use_one_fcpxml_per_readback_and_verify_after_reopen(self):
         sdk, manager, state, project, reopened = fake_resolve()
         pool = project.GetMediaPool()
