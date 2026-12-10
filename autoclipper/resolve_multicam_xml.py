@@ -29,13 +29,15 @@ def multicam_xml(resolve, timeline):
     try:
         path = export_fcpxml(resolve, timeline, folder)
         root = ET.parse(path).getroot()
-        yield root
     except (OSError, ET.ParseError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         raise RuntimeError(f"Multicam FCPXML verification failed: {exc}. Diagnostic folder: {folder}") from exc
-    else:
+    yield root
+    try:
         path.unlink()
         if not any(folder.iterdir()):
             folder.rmdir()
+    except OSError:
+        pass
 
 
 def one(nodes, description):
@@ -58,10 +60,12 @@ def asset_path(asset):
     originals = [rep for rep in asset.findall("media-rep") if rep.get("kind") == "original-media"]
     uri = one(originals, "original-media representation").get("src") if originals else asset.get("src")
     url = urlsplit(uri or "")
-    require(url.scheme == "file" and url.netloc in ("", "localhost") and not url.query and not url.fragment,
+    require(url.scheme == "file" and not url.query and not url.fragment,
             f"Unsupported original-media URL: {uri}")
     path = unquote(url.path)
-    if re.match(r"^/[A-Za-z]:/", path):
+    if url.netloc and url.netloc != "localhost":
+        path = f"//{url.netloc}{path}"
+    elif re.match(r"^/[A-Za-z]:/", path):
         path = path[1:]
     require(Path(path).is_absolute(), f"Original-media URL has no absolute path: {uri}")
     return Path(path).resolve()

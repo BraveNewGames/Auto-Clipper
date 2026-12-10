@@ -231,15 +231,14 @@ def _reach(edges, start):
 
 
 def reference_candidates(session, edges):
-    """Part ids that reach at least one other part, best reference first: most parts reached,
-    then earliest (POV order, part index), then highest total edge confidence."""
+    """Part ids reaching another part, preferring placed parts, then reach and POV order."""
     ranked = []
     for pov_i, pov in enumerate(session.povs):
         for pt in pov.parts:
             n = _reach(edges, pt.part_id)
             if n:
                 total = sum(conf for _, _, conf, _, _ in edges.get(pt.part_id, ()))
-                ranked.append((-n, pov_i, pt.index, -total, pt.part_id))
+                ranked.append((pt.offset_source not in _PLACED_SOURCES, -n, pov_i, pt.index, -total, pt.part_id))
     ranked.sort()
     return [r[-1] for r in ranked]
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from xml.etree.ElementTree import Element, ElementTree, SubElement, fromstring
 
-from autoclipper.resolve_multicam_xml import verify_multicam_xml
+from autoclipper.resolve_multicam_xml import asset_path, multicam_xml, verify_multicam_xml
 
 from autoclipper.models import Part, POV, Review, Session, Suggestion
 from autoclipper.resolve_builder import (build_export, build_segment, describe_failure, import_reference_sources,
@@ -299,6 +299,31 @@ def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, flo
 
 
 class ResolveBuilderTests(unittest.TestCase):
+    def test_fcpxml_accepts_unc_media_host(self):
+        asset = Element("asset", src="file://nas-dv/recordings/clip%20one.mp4")
+        self.assertEqual(asset_path(asset), Path(r"\\nas-dv\recordings\clip one.mp4").resolve())
+
+    def test_fcpxml_cleanup_error_does_not_fail_verified_readback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timeline.fcpxml"
+            path.write_text("<fcpxml/>", encoding="utf-8")
+            with (patch("autoclipper.resolve_multicam_xml.mkdtemp", return_value=folder),
+                  patch("autoclipper.resolve_multicam_xml.export_fcpxml", return_value=path),
+                  patch.object(Path, "unlink", side_effect=OSError("cleanup failed"))):
+                with multicam_xml(None, None) as root:
+                    self.assertEqual(root.tag, "fcpxml")
+
+    def test_fcpxml_does_not_relabel_verification_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timeline.fcpxml"
+            path.write_text("<fcpxml/>", encoding="utf-8")
+            with (patch("autoclipper.resolve_multicam_xml.mkdtemp", return_value=folder),
+                  patch("autoclipper.resolve_multicam_xml.export_fcpxml", return_value=path)):
+                with self.assertRaisesRegex(ValueError, "marker mismatch") as caught:
+                    with multicam_xml(None, None):
+                        raise ValueError("marker mismatch")
+            self.assertEqual(str(caught.exception), "marker mismatch")
+
     def test_resolve_1_9_angle_offsets_are_relative_to_zero_in_both_segments(self):
         from samples.probe_multicam_handles import manifest_for
 
@@ -362,7 +387,10 @@ class ResolveBuilderTests(unittest.TestCase):
                     build_export(manifest, project_name="AutoClipper Stage2 Test 20260101-000000")
                 pool.AppendToTimeline.assert_called()
                 manager.SaveProject.assert_not_called()
-                self.assertIn("Diagnostic folder:", str(caught.exception))
+                if failure in ("missing", "unparseable"):
+                    self.assertIn("Diagnostic folder:", str(caught.exception))
+                else:
+                    self.assertNotIn("Multicam FCPXML verification failed:", str(caught.exception))
                 if failure != "missing":
                     self.assertTrue(paths[0].is_file())
 

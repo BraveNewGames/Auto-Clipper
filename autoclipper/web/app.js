@@ -415,7 +415,7 @@ function renderAlignSuggestions() {
   const sugg = state.alignSuggestions;
   const checks = [];
   const rows = sugg.map((x) => {
-    const usable = x.offset != null && x.method !== "reference";
+    const usable = x.offset != null && (x.method !== "reference" || Math.abs(x.delta ?? 0) > 0.001);
     const cb = h("input", { type: "checkbox", disabled: !usable,
       checked: usable && (x.confidence ?? 0) >= 0.5 && x.current_source !== "manual" && Math.abs(x.delta ?? 1) > 0.001 });
     checks.push([cb, x]);
@@ -423,7 +423,7 @@ function renderAlignSuggestions() {
     const conf = x.confidence == null ? null : Math.round(x.confidence * 100);
     return h("tr", null, h("td", null, cb), h("td", null, x.label || x.part_id),
       h("td", { class: "mono" }, fmt(x.current_offset), " ", h("span", { class: "src " + (x.current_source || "") }, x.current_source || "")),
-      h("td", { class: "mono" }, x.method === "reference" ? "reference (kept)" : x.offset == null ? h("span", { class: "muted" }, "no reliable match") : fmt(x.offset)),
+      h("td", { class: "mono" }, x.method === "reference" && !usable ? "reference (kept)" : x.offset == null ? h("span", { class: "muted" }, "no reliable match") : fmt(x.offset)),
       h("td", { class: "mono " + (delta && Math.abs(delta) > 1 ? "warn-text" : "muted") }, delta == null ? "" : (delta >= 0 ? "+" : "") + delta.toFixed(2) + "s"),
       h("td", null, conf == null ? "—" : h("span", { class: "badge " + (conf >= 70 ? "good" : conf >= 40 ? "warn" : "bad") }, conf + "%")),
       h("td", null, x.support ?? ""), h("td", null, x.matched_label || x.matched_with || ""), h("td", { class: "muted small" }, x.method || ""));

@@ -14,7 +14,9 @@ Auto-Clipper builds a full-extents multicam for each selected segment, synced on
 
 Resolve Studio 21.2.0.6 hid the multicam's inner timeline. For the 24 fps synthetic diagnostic, Resolve reported the expected 96 parent frames and both source-start getters returned the expected frame 48. The raw FCPXML 1.9 showed full-length angles with the expected relative offsets for both built segments. Resolve writes angle offsets from zero and the parent clip start as multicam timecode plus lead-in. The first live build stopped at the original verifier's coordinate check, before save or reopen. The corrected verifier has offline regression coverage.
 
-Pending live checks include the corrected verifier, save and reopened readback, angle switching by eye, extending both edges, audio by ear, Group Reference Audio, fixed-mic segments, add-to-open export, and real recordings. The raw export ordered the first segment A, B and the second B, A, even though both manifest entries list A, B. Check whether Resolve's angle numbers and switch shortcuts follow that order. Earliest-source ordering is a hypothesis.
+The 2026-12-09 synthetic live probe PASSED on NAS-DV: build, save and reopen succeeded. The owner confirmed sync, angle order (A first in both clips), handles and sound.
+
+Pending live checks are Group Reference Audio, fixed-mic segments, add-to-open export, and real recordings.
 
 The equal-margin diagnostic also aligned structurally. Moving all In marks earlier by the same margin and all Out marks later by the same margin preserved the edit offset. The fixture yielded 24 frames before and 12 after. Each shared margin is limited by the available frames on the shortest side among the angles. At a split boundary one margin may be zero. This fallback is probe-only.
 
@@ -32,9 +34,6 @@ Get-Content -LiteralPath $log
 
 Run live only in a window approved by the owner, with Resolve already at Project Manager and their project saved and closed. The probe uses synthetic media in the system temp directory and creates one new `AutoClipper DirectorA Test` scratch project. It records raw diagnostic readings and FCPXML paths in the log. Keep production projects, recordings and preferences untouched. If the probe fails, retain the log and raw exports, stop Resolve calls and check with the owner before another attempt.
 
-## Owner checklist
+## Remaining checks
 
-1. Verify the scratch timeline opens after save and reopen. Switch angles and check that the burned-in session frames agree across angles at frames 48?71 and 72?83. A changes recording parts at frame 72. Try the same angle shortcut in both clips and check which POV appears.
-2. Make room around the clips and drag both edges. The burned-in frames should continue through the extension. Check that B goes black after session frame 95 in the second clip while A continues.
-3. Listen while switching angles. The pitch should follow the chosen POV and the clicks should stay on the same beat.
-4. Use separately approved scratch tests for Group Reference Audio, fixed-mic segments, add-to-open, and real recordings.
+Use separately approved scratch tests for Group Reference Audio, fixed-mic segments, add-to-open, and real recordings.

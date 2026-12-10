@@ -114,6 +114,34 @@ def isolated_first_part_session():
 
 
 class IsolatedReferenceTests(unittest.TestCase):
+    def test_shifted_reference_is_applied_with_other_offsets(self):
+        s = make_session([("Bob", [("bob-p1", 0.0, 100.0)]),
+                          ("Cindy", [("cindy-p1", 0.0, 100.0)]),
+                          ("Didi", [("didi-p1", 0.0, 100.0)])])
+        cues = {"bob-p1": [], "cindy-p1": [], "didi-p1": []}
+        for i, line in enumerate(LINES[:6]):
+            t = 20 + i * 10
+            cues["cindy-p1"].append(cue("cindy-p1", "cindy", i, t - 7, t - 6, "team", line))
+            cues["didi-p1"].append(cue("didi-p1", "didi", i, t, t + 1, "named", line, "Didi"))
+        report = suggest_offsets_report(s, cues)
+        by = {x["part_id"]: x for x in report["suggestions"]}
+        self.assertEqual(report["reference_part_id"], "cindy-p1")
+        self.assertEqual((by["cindy-p1"]["offset"], by["cindy-p1"]["delta"]), (7.0, 7.0))
+        self.assertEqual(by["didi-p1"]["offset"], 0.0)
+        apply_suggested_offsets(s, [by["cindy-p1"], by["didi-p1"]])
+        self.assertEqual((s.part_by_id("cindy-p1").offset, s.part_by_id("didi-p1").offset), (7.0, 0.0))
+
+    def test_auto_pick_prefers_chained_part_when_isolated_pov_is_first(self):
+        s, cues, _ = isolated_first_part_session()
+        s.povs.insert(0, s.povs.pop())  # Bob is the default isolated reference.
+        report = suggest_offsets_report(s, cues)
+        self.assertEqual(report["reference_part_id"], "andres-p2")
+        by = {x["part_id"]: x for x in report["suggestions"]}
+        self.assertEqual(by["andres-p2"]["offset"], 300.0)
+        apply_suggested_offsets(s, report["suggestions"])
+        self.assertEqual(s.part_by_id("andres-p2").offset, 300.0)
+        self.assertEqual(s.part_by_id("andres-p2").offset_source, "chained")
+
     def test_default_isolated_reference_is_replaced(self):
         s, cues, true = isolated_first_part_session()
         r = suggest_offsets_report(s, cues)
