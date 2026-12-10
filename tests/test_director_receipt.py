@@ -15,7 +15,7 @@ from autoclipper.director_poc.receipt import validate_review_receipt
 from autoclipper.fkb import FKBStore, FootageKnowledgeBase, Session
 from autoclipper.resolve_builder import build_export
 
-from test_resolve_builder import add_fixture_media_mapping, fake_resolve, make_manifest
+from test_resolve_builder import add_fixture_media_mapping, fake_resolve, hide_multicam_timelines, make_manifest
 
 
 PROJECT = "AutoClipper DirectorA Test 20261120-010203"
@@ -29,7 +29,8 @@ class DirectorReceiptTests(unittest.TestCase):
         self.manifest = make_manifest(self.root)
         for name in ("a1", "a2", "b1"):
             (self.root / f"{name}.mp4").touch()
-        self.sdk, _, _, project, self.reopened = fake_resolve()
+        self.sdk, _, self.state, project, self.reopened = fake_resolve()
+        self.project = project
         project.GetUniqueId.return_value = self.reopened.GetUniqueId.return_value = "fixture-project"
         self.timeline = self.reopened.GetTimelineByIndex.return_value
         self.timeline.GetUniqueId.return_value = "fixture-timeline"
@@ -66,6 +67,15 @@ class DirectorReceiptTests(unittest.TestCase):
                 self.assertIn(message, stderr.getvalue())
                 self.assertNotIn("DaVinciResolveScript", [call.args[0] for call in imports.call_args_list])
                 connect.assert_not_called()
+
+    def test_receipt_accepts_verified_fcpxml_angles_when_sdk_hides_them(self):
+        manifest = self.rebased_review()
+        hide_multicam_timelines(self.sdk, self.state, self.project,
+                                [self.project.GetMediaPool().CreateEmptyTimeline(), self.timeline],
+                                floor_parent=True)
+        built = self.build(manifest)
+        self.assertEqual(built["segments"][0]["angle_evidence"], "fcpxml")
+        self.assertEqual(validate_review_receipt(manifest, built).session_origin, 60)
 
     def test_missing_build_file_or_receipt_blocks_both_modes(self):
         self.assert_preflight_refuses(self.manifest, None, "Cannot verify the scratch review build receipt")

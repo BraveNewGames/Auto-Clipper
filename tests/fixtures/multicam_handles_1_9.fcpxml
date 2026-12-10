@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<fcpxml version="1.9">
+  <resources>
+    <asset id="a1" start="0/1s" duration="3/1s"><media-rep kind="original-media" src="A1_URI"/></asset>
+    <asset id="a2" start="0/1s" duration="5/1s"><media-rep kind="original-media" src="A2_URI"/></asset>
+    <asset id="b1" start="0/1s" duration="3/1s"><media-rep kind="original-media" src="B1_URI"/></asset>
+    <media id="mc1">
+      <multicam tcStart="3600/1s">
+        <mc-angle name="A" angleID="one-a"><asset-clip ref="a1" start="0/1s" duration="3/1s" offset="0/1s"/></mc-angle>
+        <mc-angle name="B" angleID="one-b">
+          <gap start="3600/1s" duration="1/1s" offset="0/1s"/>
+          <asset-clip ref="b1" start="0/1s" duration="3/1s" offset="1/1s"/>
+        </mc-angle>
+      </multicam>
+    </media>
+    <media id="mc2">
+      <multicam tcStart="3600/1s">
+        <mc-angle name="B" angleID="two-b"><asset-clip ref="b1" start="0/1s" duration="3/1s" offset="0/1s"/></mc-angle>
+        <mc-angle name="A" angleID="two-a">
+          <gap start="3600/1s" duration="2/1s" offset="0/1s"/>
+          <asset-clip ref="a2" start="0/1s" duration="5/1s" offset="2/1s"/>
+        </mc-angle>
+      </multicam>
+    </media>
+  </resources>
+  <project>
+    <sequence tcStart="3600/1s">
+      <spine>
+        <mc-clip ref="mc1" start="3602/1s" duration="1/1s" offset="3600/1s"/>
+        <mc-clip ref="mc2" start="3602/1s" duration="1/2s" offset="3601/1s"/>
+      </spine>
+    </sequence>
+  </project>
+</fcpxml>

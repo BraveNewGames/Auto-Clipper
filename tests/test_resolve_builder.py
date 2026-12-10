@@ -6,11 +6,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import Mock, patch
+from xml.etree.ElementTree import Element, ElementTree, SubElement, fromstring
+
+from autoclipper.resolve_multicam_xml import asset_path, multicam_xml, verify_multicam_xml
 
 from autoclipper.models import Part, POV, Review, Session, Suggestion
-from autoclipper.resolve_builder import (build_export, describe_failure, import_reference_sources,
+from autoclipper.resolve_builder import (build_export, build_segment, describe_failure, import_reference_sources,
                                          import_sources, main, read_export, reference_xml_matches)
 from autoclipper.resolve_manifest import build_manifest, build_review_manifest, compile_edit_plan, source_mapping_digest
 
@@ -73,7 +77,7 @@ def fake_resolve():
     pool = project.GetMediaPool.return_value
     timeline, reopened_timeline = pool.CreateEmptyTimeline.return_value, Mock()
     state = {"current": None, "media": [], "reference_media": [], "video": [], "audio": [],
-             "audio2": [], "markers": {}, "reference_folder": None, "current_folder": "root"}
+             "audio2": [], "markers": {}, "append_starts": {}, "reference_folder": None, "current_folder": "root"}
     manager.GetCurrentProject.side_effect = lambda: state["current"]
     manager.GetProjectListInCurrentFolder.return_value = []
     project.GetTimelineCount.return_value = 0
@@ -129,7 +133,7 @@ def fake_resolve():
     def import_media(paths):
         path, = paths
         clip = Mock()
-        properties = {"File Path": path, "FPS": "60", "Frames": "600", "Online Status": "Online"}
+        properties = {"File Path": path, "FPS": "60", "Frames": "500" if path.endswith("b1.mp4") else "600", "Online Status": "Online"}
         clip.GetClipProperty.side_effect = properties.get
         clip.GetAudioMapping.return_value = json.dumps({"track_mapping": {
             "1": {"channel_idx": [1, 2], "mute": False, "type": "stereo"},
@@ -169,9 +173,27 @@ def fake_resolve():
     def create_multicam(sources, options):
         clip = Mock()
         clip.GetName.return_value = options["name"]
-        clip.GetTimeline.return_value = None
-        marks = sources[0].GetMarkInOut()["video"]
-        props = {"Type": "Multicam", "File Path": "", "Frames": str(marks["out"] - marks["in"] + 1)}
+        marks = [source.GetMarkInOut()["video"] for source in sources]
+        lead = max(mark["in"] for mark in marks)
+        inner = clip.GetTimeline.return_value
+        inner.GetStartFrame.return_value = 216000
+        inner.GetTrackCount.return_value = len(sources)
+        angles = []
+        for source, mark in zip(sources, marks):
+            item = Mock()
+            frames = int(source.GetClipProperty("Frames"))
+            record = 216000 + lead - mark["in"]
+            item.GetMediaPoolItem.return_value = source
+            item.GetStart.return_value = record
+            item.GetEnd.return_value = record + frames
+            item.GetDuration.return_value = frames
+            item.GetSourceStartFrame.return_value = 0
+            item.GetSourceEndFrame.return_value = frames - 1
+            angles.append(item)
+        inner.GetItemListInTrack.side_effect = lambda _kind, index: [angles[index - 1]]
+        inner.GetTrackName.side_effect = lambda _kind, index: sources[index - 1].GetName()
+        total = max(item.GetEnd() for item in angles) - 216000
+        props = {"Type": "Multicam", "File Path": "", "Frames": str(total)}
         clip.GetClipProperty.side_effect = props.get
         return [clip]
 
@@ -189,6 +211,7 @@ def fake_resolve():
             item.GetEnd.return_value = start + length
             item.GetDuration.return_value = length
             item.GetSourceStartFrame.return_value = source_start
+            state["append_starts"][item] = source_start
             item.GetSourceEndFrame.return_value = source_start + length - 2
             item.GetSourceAudioChannelMapping.return_value = json.dumps({
                 "track_mapping": {"1": {"channel_idx": [1, 2], "mute": False, "type": "stereo"}},
@@ -212,7 +235,213 @@ def fake_resolve():
     return sdk, manager, state, project, reopened
 
 
+def hide_multicam_timelines(sdk, state, project, timelines, *, failure=None, floor_parent=False):
+    """Export XML from the fake Resolve layout while hiding its native angle timelines."""
+    resolve = sdk.scriptapp.return_value
+    pool = project.GetMediaPool()
+    create = pool.CreateMulticamClip.side_effect
+    hidden = {}
+    paths = []
+
+    def make(sources, options):
+        multicam, = create(sources, options)
+        hidden[multicam] = multicam.GetTimeline()
+        multicam.GetTimeline.return_value = None
+        return [multicam]
+
+    def export(target, export_type, _subtype):
+        if export_type != resolve.EXPORT_FCPXML_1_9 or failure == "missing":
+            return False
+        paths.append(Path(target))
+        if failure == "unparseable":
+            Path(target).write_text("<fcpxml><resources>", encoding="utf-8")
+            return True
+
+        def seconds(frames):
+            return f"{Fraction(frames, 60)}s"
+
+        root = Element("fcpxml", version="1.9")
+        resources = SubElement(root, "resources")
+        project_node = SubElement(root, "project")
+        sequence = SubElement(project_node, "sequence", tcStart="3600s")
+        spine = SubElement(sequence, "spine")
+        for i, video in enumerate(state["video"]):
+            media_item = video.GetMediaPoolItem()
+            inner = hidden[media_item]
+            media = SubElement(resources, "media", id=f"mc{i}")
+            multicam = SubElement(media, "multicam", tcStart="3600s")
+            original_start = state["append_starts"][video]
+            SubElement(spine, "mc-clip", ref=f"mc{i}", start=seconds(216000 + original_start + (failure == "parent")),
+                       offset=seconds(video.GetStart()), duration=seconds(video.GetDuration()))
+            if failure == "linked_audio":
+                spine[-1].set("audioStart", seconds(216000 + original_start + 1))
+            if floor_parent:
+                video.GetSourceStartFrame.return_value = original_start - 1
+            for index in range(1, inner.GetTrackCount("video") + 1):
+                item, = inner.GetItemListInTrack("video", index)
+                clip = item.GetMediaPoolItem()
+                ref = f"asset{i}-{index}"
+                asset = SubElement(resources, "asset", id=ref, start="0s", duration=seconds(item.GetDuration()))
+                SubElement(asset, "media-rep", kind="original-media", src=Path(clip.GetClipProperty("File Path")).as_uri())
+                angle = SubElement(multicam, "mc-angle", name=inner.GetTrackName("video", index))
+                start = item.GetStart() - inner.GetStartFrame()
+                if start > 0:
+                    SubElement(angle, "gap", start="3600s", offset="0s", duration=seconds(start))
+                SubElement(angle, "asset-clip", ref=ref, start="0s",
+                           offset=seconds(start + (failure == "angle")), duration=seconds(item.GetDuration()))
+        ElementTree(root).write(target, encoding="utf-8")
+        return True
+
+    pool.CreateMulticamClip.side_effect = make
+    for timeline in timelines:
+        timeline.Export.side_effect = export
+    return paths
+
+
 class ResolveBuilderTests(unittest.TestCase):
+    def test_fcpxml_accepts_unc_media_host(self):
+        asset = Element("asset", src="file://nas-dv/recordings/clip%20one.mp4")
+        self.assertEqual(asset_path(asset), Path(r"\\nas-dv\recordings\clip one.mp4").resolve())
+
+    def test_fcpxml_cleanup_error_does_not_fail_verified_readback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timeline.fcpxml"
+            path.write_text("<fcpxml/>", encoding="utf-8")
+            with (patch("autoclipper.resolve_multicam_xml.mkdtemp", return_value=folder),
+                  patch("autoclipper.resolve_multicam_xml.export_fcpxml", return_value=path),
+                  patch.object(Path, "unlink", side_effect=OSError("cleanup failed"))):
+                with multicam_xml(None, None) as root:
+                    self.assertEqual(root.tag, "fcpxml")
+
+    def test_fcpxml_does_not_relabel_verification_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "timeline.fcpxml"
+            path.write_text("<fcpxml/>", encoding="utf-8")
+            with (patch("autoclipper.resolve_multicam_xml.mkdtemp", return_value=folder),
+                  patch("autoclipper.resolve_multicam_xml.export_fcpxml", return_value=path)):
+                with self.assertRaisesRegex(ValueError, "marker mismatch") as caught:
+                    with multicam_xml(None, None):
+                        raise ValueError("marker mismatch")
+            self.assertEqual(str(caught.exception), "marker mismatch")
+
+    def test_resolve_1_9_angle_offsets_are_relative_to_zero_in_both_segments(self):
+        from samples.probe_multicam_handles import manifest_for
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            xml = (Path(__file__).with_name("fixtures") / "multicam_handles_1_9.fcpxml").read_text()
+            source_frames = {}
+            for part, frames in (("A1", 72), ("A2", 120), ("B1", 72)):
+                path = (root / f"{part}.mp4").resolve()
+                xml = xml.replace(f"{part}_URI", path.as_uri())
+                source_frames[path] = frames
+            exported = fromstring(xml)
+            first, second = manifest_for(root)["segments"]
+            for segment, expected in ((first, [("A", 0, 72), ("B", 24, 72)]),
+                                      (second, [("B", 0, 72), ("A", 48, 120)])):
+                rows = verify_multicam_xml(exported, 24, segment, segment["segment_id"], 48, source_frames)
+                self.assertEqual([(row["angle_name"], row["record_start"], row["duration"])
+                                  for row in rows], expected)
+            asset = exported.find(".//mc-angle/asset-clip")
+            asset.set("offset", "3600s")
+            with self.assertRaisesRegex(RuntimeError, "Angle A differs"):
+                verify_multicam_xml(exported, 24, first, "handles-1", 48, source_frames)
+
+    def test_hidden_angles_use_one_fcpxml_per_readback_and_verify_after_reopen(self):
+        sdk, manager, state, project, reopened = fake_resolve()
+        pool = project.GetMediaPool()
+        paths = hide_multicam_timelines(sdk, state, project,
+                                        [pool.CreateEmptyTimeline(), reopened.GetTimelineByIndex(1)],
+                                        floor_parent=True)
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = make_manifest(Path(folder))
+            for name in ("a1", "a2", "b1"):
+                (Path(folder) / f"{name}.mp4").touch()
+            with (patch.dict(sys.modules, {"DaVinciResolveScript": sdk}),
+                  patch("autoclipper.resolve_multicam_xml.mkdtemp",
+                        side_effect=lambda **kw: tempfile.mkdtemp(dir=folder, **kw))):
+                report = build_export(manifest, project_name="AutoClipper Stage2 Test 20260101-000000")
+            manager.SaveProject.assert_called_once()
+            self.assertEqual(len(paths), 2)
+            self.assertTrue(all(not path.exists() for path in paths))
+            row = report["segments"][0]
+            self.assertEqual(row["angle_evidence"], "fcpxml")
+            self.assertEqual((row["video"]["source_start"], row["video"]["source_start_getter"]), (120, 119))
+            self.assertEqual([(angle["record_start"], angle["record_end"]) for angle in row["angles"]],
+                             [(50, 650), (0, 500)])
+
+    def test_hidden_angles_require_matching_parseable_export(self):
+        for failure, message in (("angle", "Angle A differs"), ("parent", "Parent source start"),
+                                 ("linked_audio", "Linked multicam audio range differs"), ("missing", "did not produce"), ("unparseable", "no element found")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                sdk, manager, state, project, _ = fake_resolve()
+                pool = project.GetMediaPool()
+                paths = hide_multicam_timelines(sdk, state, project, [pool.CreateEmptyTimeline()], failure=failure)
+                manifest = make_manifest(Path(folder))
+                for name in ("a1", "a2", "b1"):
+                    (Path(folder) / f"{name}.mp4").touch()
+                with (patch.dict(sys.modules, {"DaVinciResolveScript": sdk}),
+                      patch("autoclipper.resolve_multicam_xml.mkdtemp",
+                            side_effect=lambda **kw: tempfile.mkdtemp(dir=folder, **kw)),
+                      self.assertRaisesRegex(RuntimeError, message) as caught):
+                    build_export(manifest, project_name="AutoClipper Stage2 Test 20260101-000000")
+                pool.AppendToTimeline.assert_called()
+                manager.SaveProject.assert_not_called()
+                if failure in ("missing", "unparseable"):
+                    self.assertIn("Diagnostic folder:", str(caught.exception))
+                else:
+                    self.assertNotIn("Multicam FCPXML verification failed:", str(caught.exception))
+                if failure != "missing":
+                    self.assertTrue(paths[0].is_file())
+
+    def test_full_extents_fail_before_append_and_restore_marks(self):
+        for failure, message in (("duration", "expected 650"), ("placement", "angle A differs")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                sdk, _, _, project, _ = fake_resolve()
+                pool = project.GetMediaPool()
+                segment = make_manifest(Path(folder))["segments"][0]
+                clips = {}
+                for angle in segment["angles"]:
+                    path = Path(angle["mp4_path"]).resolve()
+                    clip, = pool.ImportMedia([str(path)])
+                    clip.SetName(angle["pov_name"])
+                    clips[path] = clip
+                originals = [clip.GetMarkInOut() for clip in clips.values()]
+                create = pool.CreateMulticamClip.side_effect
+
+                def mismatched(sources, options):
+                    multicam, = create(sources, options)
+                    if failure == "duration":
+                        multicam.GetClipProperty.side_effect = {"Type": "Multicam", "Frames": "649"}.get
+                    else:
+                        multicam.GetTimeline().GetItemListInTrack("video", 1)[0].GetStart.return_value += 1
+                    return [multicam]
+
+                pool.CreateMulticamClip.side_effect = mismatched
+                created = []
+                with self.assertRaisesRegex(RuntimeError, message):
+                    build_segment(sdk.scriptapp(), project, pool, pool.CreateEmptyTimeline(),
+                                  segment, "test multicam", clips, 60, created=created)
+                pool.AppendToTimeline.assert_not_called()
+                self.assertEqual(len(created), 1)
+                self.assertEqual([clip.GetMarkInOut() for clip in clips.values()], originals)
+
+    def test_full_extents_with_no_handles(self):
+        sdk, _, _, project, _ = fake_resolve()
+        pool = project.GetMediaPool()
+        segment = make_manifest(Path.cwd())["segments"][0]
+        angle = segment["angles"][0]
+        segment["angles"] = [dict(angle, source_in_frame=0, source_out_frame=600,
+                                  handle_before_frames=0, handle_after_frames=0)]
+        segment["duration_frames"] = 600
+        path = Path(angle["mp4_path"]).resolve()
+        clip, = pool.ImportMedia([str(path)])
+        clip.SetName(angle["pov_name"])
+        build_segment(sdk.scriptapp(), project, pool, pool.CreateEmptyTimeline(),
+                      segment, "test multicam", {path: clip}, 60)
+        placement, = pool.AppendToTimeline.call_args.args[0]
+        self.assertEqual((placement["startFrame"], placement["endFrame"]), (0, 600))
+
     def test_reference_start_getter_discrepancy_needs_matching_xml(self):
         sdk, _, state, project, reopened = fake_resolve()
         with tempfile.TemporaryDirectory() as folder:
@@ -650,12 +879,24 @@ class ResolveBuilderTests(unittest.TestCase):
             self.assertEqual(report["segments"][0]["unavailable"][0]["reason"], "recording_gap")
             self.assertEqual(report["segments"][1]["duration_frames"], 6)
             self.assertEqual(len(report["segments"][1]["planned_angles"]), 1)
+            first, single = report["segments"][:2]
+            self.assertEqual((first["multicam_source_start"], first["multicam_frames"]), (120, 650))
+            self.assertEqual(first["video"]["source_start"], 120)
+            self.assertEqual(first["audio"]["source_start"], 120)
+            self.assertEqual([(angle["record_start"], angle["record_end"]) for angle in first["angles"]],
+                             [(216050, 216650), (216000, 216500)])
+            self.assertEqual((single["multicam_source_start"], single["multicam_frames"]), (180, 500))
+            state["video"][0].GetSourceStartFrame.return_value = 119
+            with self.assertRaisesRegex(RuntimeError, "expected source start 120, got 119"):
+                read_export(reopened.GetTimelineByIndex(1), manifest["segments"],
+                            [row["multicam"] for row in report["segments"]])
             self.assertIn("short_segment", {warning["code"] for warning in report["warnings"]})
             pool = project.GetMediaPool.return_value
             self.assertEqual(pool.ImportMedia.call_count, 3)
             self.assertEqual(pool.CreateEmptyTimeline.call_count, 1)
             self.assertEqual(pool.CreateMulticamClip.call_count, 4)
             options = pool.CreateMulticamClip.call_args.args[1]
+            self.assertIs(options["useFullClipExtents"], True)
             self.assertEqual([options[key] for key in ("angleSyncMode", "angleNameMode", "multicamAudioMode")],
                              ["in", "clip", "source"])
             self.assertEqual([clip.SetAudioMapping.call_count for clip in state["media"]], [1, 1, 1])
