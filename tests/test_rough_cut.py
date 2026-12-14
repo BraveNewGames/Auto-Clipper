@@ -479,6 +479,27 @@ class RoughCutApiTests(unittest.TestCase):
         self.assertEqual(result_path.parent.parent, cuts / saved["cut_id"])
         self.assertEqual(self.session_json, (self.folder / ".autoclipper" / "session.json").read_bytes())
 
+    def test_saved_cut_list_builds_by_id_and_marks_changed_session_stale(self):
+        self.assertEqual(self.call("/api/rough-cut/saved"), {"cuts": []})
+        info = self.call("/api/rough-cut/prompt", {})
+        saved = self.call("/api/rough-cut/import", {"text": answer(info["export_id"], GOOD_CLIPS)})
+        listed, = self.call("/api/rough-cut/saved")["cuts"]
+        self.assertEqual((listed["cut_id"], listed["title"], listed["clip_count"]),
+                         (saved["cut_id"], saved["title"], len(GOOD_CLIPS)))
+        self.assertTrue(listed["saved_at"])
+        self.assertTrue(listed["valid"])
+        self.assertIsNone(listed["reason"])
+        self.stub_builder()
+        self.call("/api/rough-cut/build", {"cut_id": listed["cut_id"]})
+        self.assertEqual(self.wait_job()["state"], "done")
+        with self.app.lock:
+            self.app.session.povs[0].parts[0].offset += 1
+        stale, = self.call("/api/rough-cut/saved")["cuts"]
+        self.assertFalse(stale["valid"])
+        self.assertIn("changed since this cut was saved", stale["reason"])
+        self.assertIn("changed since this rough cut was validated",
+                      self.call("/api/rough-cut/build", {"cut_id": stale["cut_id"]}, expect=409)["error"])
+
     def test_add_timeline_mode_passes_builder_flags_and_default_does_not(self):
         info = self.call("/api/rough-cut/prompt", {})
         saved = self.call("/api/rough-cut/import", {"text": answer(info["export_id"], GOOD_CLIPS)})
@@ -683,7 +704,9 @@ class RoughCutApiTests(unittest.TestCase):
         ids = self.import_three()
         gate = threading.Event()
         calls = self.stub_batch_builder(gate=gate)
-        job = self.call("/api/rough-cut/build-batch", {"cut_ids": ids})
+        listed = self.call("/api/rough-cut/saved")["cuts"]
+        self.assertEqual({cut["cut_id"] for cut in listed if cut["valid"]}, set(ids))
+        job = self.call("/api/rough-cut/build-batch", {"cut_ids": [cut["cut_id"] for cut in reversed(listed)]})
         self.assertEqual(job["kind"], "rough_cut_batch")
         running = self.call("/api/resolve/status")
         self.assertEqual(running["batch_position"], "Cut 1 of 3")
@@ -712,6 +735,39 @@ class RoughCutApiTests(unittest.TestCase):
         self.assertIsNone(done["phase"])
         self.assertIsNone(done["batch_position"])
         self.assertEqual(done["summary"], "Batch: 2 added, 1 failed.")
+
+    def test_cancel_batch_finishes_current_cut_and_cancels_remaining(self):
+        ids = self.import_three()
+        listed = self.call("/api/rough-cut/saved")["cuts"]
+        self.assertEqual({cut["cut_id"] for cut in listed}, set(ids))
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def run(manifest_path, project, result_path, extra_args=None):
+            calls.append(manifest_path.parent.name)
+            entered.set()
+            release.wait(10)
+            result_path.write_text(json.dumps({"timeline": extra_args[2]}), encoding="utf-8")
+            return 0, "", ""
+
+        self.app.run_builder = run
+        self.call("/api/rough-cut/cancel-batch", {}, expect=409)
+        self.call("/api/rough-cut/build-batch", {"cut_ids": ids})
+        try:
+            self.assertTrue(entered.wait(10))
+            cancelling = self.call("/api/rough-cut/cancel-batch", {})
+            self.assertTrue(cancelling["cancel_requested"])
+            self.assertEqual(cancelling["phase"], "Cancelling after current cut")
+            self.assertEqual(cancelling["cuts"][0]["state"], "running")
+        finally:
+            release.set()
+        done = self.wait_batch()
+        self.assertEqual(calls, ids[:1])
+        self.assertEqual([cut["state"] for cut in done["cuts"]], ["done", "cancelled", "cancelled"])
+        self.assertEqual(done["state"], "cancelled")
+        self.assertIn("2 cancelled", done["summary"])
+        self.assertIsNone(done["phase"])
+        self.call("/api/rough-cut/cancel-batch", {}, expect=409)
 
     def test_a_builder_timeout_stops_the_batch_and_marks_the_rest_not_started(self):
         import subprocess

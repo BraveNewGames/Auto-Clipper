@@ -97,7 +97,8 @@ const state = {
   focusIdx: -1,
   exportResult: null, exportInfo: null, exportMode: "exclude_rejected",
   resolve: null,
-  roughCut: { brief: "", target: "", info: null, answer: "", result: null },
+  roughCut: { brief: "", target: "", info: null, answer: "", result: null,
+    saved: null, selected: new Set(), job: null },
   director: null,  // created on first use of the Director tab; independent of the open session
 };
 
@@ -106,7 +107,8 @@ function applyPayload(p) {
     if (!state.session || state.session.folder !== p.session.folder) {
       state.exportResult = null; state.alignSuggestions = null; state.transcriptQ = "";
       state.resolve = null;
-      state.roughCut = { brief: "", target: "", info: null, answer: "", result: null };
+      state.roughCut = { brief: "", target: "", info: null, answer: "", result: null,
+        saved: null, selected: new Set(), job: null };
     }
     state.exportInfo = null;
     state.session = p.session; state.coverage = p.coverage; state.reviewers = p.reviewers || [];
@@ -1021,6 +1023,7 @@ function resolvePanel() {
 // Copy a prompt, paste the AI's ordered clip list back, validate it strictly, then build it into a
 // new Resolve project through the same single export job as Export to Resolve.
 const jobPolls = {};
+let roughPollBox = null;
 
 function roughBody() {
   const rc = state.roughCut;
@@ -1044,12 +1047,21 @@ function pollJob(kind, setJob, box, fill, labels) {
       if (box.isConnected) fill(box);
       if (job.state === "done") toast(labels.done, "ok");
       if (job.state === "failed") toast(labels.failed, "error");
+      if (job.state === "cancelled") toast("Batch cancelled after the current cut", "warn");
     } catch (e) { clearInterval(jobPolls[kind]); jobPolls[kind] = null; toast(e.message, "error"); }
   }, 1500);
 }
 
 function pollRough(box) {
-  pollJob("rough", (job) => { if (state.roughCut.result) state.roughCut.result.job = job; }, box, fillRough,
+  if (roughPollBox !== box && jobPolls.rough) {
+    clearInterval(jobPolls.rough);
+    jobPolls.rough = null;
+  }
+  roughPollBox = box;
+  pollJob("rough", (job) => {
+    state.roughCut.job = job;
+    if (state.roughCut.result) state.roughCut.result.job = job;
+  }, box, fillRough,
     { done: "Rough cut built in Resolve", failed: "Rough-cut build stopped — see the Export tab" });
 }
 
@@ -1084,11 +1096,14 @@ function batchSummary(job) {
     return `Batch: ${count("done") + count("failed")} of ${rows.length} cut(s) finished`;
   }
   const skipped = count("not_started");
-  return `Batch: ${count("done")} added, ${count("failed")} failed` + (skipped ? `, ${skipped} not started` : "");
+  const cancelled = count("cancelled");
+  return `Batch: ${count("done")} added, ${count("failed")} failed` +
+    (skipped ? `, ${skipped} not started` : "") + (cancelled ? `, ${cancelled} cancelled` : "");
 }
 
 function batchJobBox(job) {
-  const labels = { queued: "waiting", running: "building…", done: "added", failed: "failed", not_started: "not started" };
+  const labels = { queued: "waiting", running: "building…", done: "added", failed: "failed",
+    not_started: "not started", cancelled: "cancelled" };
   const rows = (job.cuts || []).map((c) => h("tr", null,
     h("td", null, c.title || c.cut_id), h("td", { class: "mono small" }, c.cut_id),
     h("td", { class: c.state === "failed" ? "bad-text" : c.state === "done" ? "good-text" : "muted" }, labels[c.state] || c.state),
@@ -1101,6 +1116,11 @@ function batchJobBox(job) {
   return h("div", { class: "resolve-job " + (job.state === "done" ? "ok" : job.state === "failed" ? "bad" : "") },
     head, running && (job.batch_position || job.phase)
       ? h("div", { class: "small" }, [job.batch_position, job.phase].filter(Boolean).join(" · ")) : null,
+    running ? h("button", { class: "btn small", disabled: job.cancel_requested ? true : null,
+      onclick: action(async () => {
+        state.roughCut.job = await api("/api/rough-cut/cancel-batch", {});
+        render();
+      }) }, job.cancel_requested ? "Cancelling after current cut" : "Cancel after current cut") : null,
     h("table", { class: "t" }, h("thead", null, h("tr", null, ["Cut", "Cut ID", "Result", "Detail", ""].map((x) => h("th", null, x)))),
       h("tbody", null, rows)));
 }
@@ -1109,7 +1129,8 @@ function roughBulkResult(r, box) {
   const job = r.job && r.job.kind === "rough_cut_batch" ? r.job : null;
   const running = job && (job.state === "running" || job.state === "preparing");
   if (running) pollRough(box);
-  r.selected = r.selected || new Set(r.saved.map((c) => c.cut_id));
+  r.selected = state.roughCut.selected;
+  const validIds = new Set((state.roughCut.saved || []).filter((c) => c.valid).map((c) => c.cut_id));
   return h("div", null,
     h("div", { class: r.saved.length ? "good-text" : "bad-text" },
       h("b", null, `${r.saved.length} cut(s) saved, ${r.rejected.length} rejected.`),
@@ -1118,20 +1139,21 @@ function roughBulkResult(r, box) {
     r.saved.length ? h("table", { class: "t" },
       h("thead", null, h("tr", null, ["Build", "#", "Title", "Entries", "Segments", ""].map((x) => h("th", null, x)))),
       h("tbody", null, r.saved.map((c) => h("tr", null,
-        h("td", null, h("input", { type: "checkbox", checked: r.selected.has(c.cut_id) ? true : null, disabled: running ? true : null,
+        h("td", null, h("input", { type: "checkbox", checked: r.selected.has(c.cut_id) ? true : null,
+          disabled: running || !validIds.has(c.cut_id) ? true : null,
           onchange: (ev) => { if (ev.target.checked) r.selected.add(c.cut_id); else r.selected.delete(c.cut_id); } })),
         h("td", { class: "muted" }, c.number), h("td", null, c.title), h("td", null, c.clips.length), h("td", null, c.segments),
         h("td", null, openBtn("Open report.md", c.report_path)))))) : null,
     r.saved.length ? h("div", { class: "row resolve-go" },
       h("button", { class: "btn primary", disabled: running ? true : null, onclick: action(async () => {
-        const ids = r.saved.map((c) => c.cut_id).filter((id) => r.selected.has(id));
+        const ids = r.saved.map((c) => c.cut_id).filter((id) => r.selected.has(id) && validIds.has(id));
         if (!ids.length) throw new Error("Tick at least one cut to build");
         r.job = await api("/api/rough-cut/build-batch", { cut_ids: ids });
+        state.roughCut.job = r.job;
         fillRough(box);
       }) }, "Build selected into open Auto-Clipper project"),
       h("span", { class: "muted small" }, "Keep the Auto-Clipper project you created earlier open. Cuts are built one at a time, one new timeline each. ",
         "If a cut fails, the next one still builds and the failure is listed.")) : null,
-    job ? batchJobBox(job) : null,
     r.rejected.length ? h("div", { class: "resolve-blockers" },
       h("b", { class: "bad-text" }, "Rejected cuts"),
       h("ul", { class: "issues bad-text" }, r.rejected.map((x) => h("li", null, h("b", null, x.label + ": "),
@@ -1151,6 +1173,7 @@ function roughResult(r, box) {
   if (!r.ok) return roughRejected(r);
   const job = r.job;
   const running = job && (job.state === "running" || job.state === "preparing");
+  const valid = (state.roughCut.saved || []).some((cut) => cut.cut_id === r.cut_id && cut.valid);
   if (running) pollRough(box);
   return h("div", null,
     h("div", { class: "good-text" }, h("b", null, `Validated “${r.title}”: `),
@@ -1163,20 +1186,69 @@ function roughResult(r, box) {
     r.warnings.length ? h("details", null, h("summary", { class: "warn-text small" }, `${r.warnings.length} warning(s)`),
       issueList(r.warnings, "warn-text")) : null,
     h("div", { class: "row resolve-go" },
-      h("button", { class: "btn primary", disabled: running ? true : null, onclick: action(async () => {
+      h("button", { class: "btn primary", disabled: running || !valid ? true : null, onclick: action(async () => {
         r.job = await api("/api/rough-cut/build", { cut_id: r.cut_id });
+        state.roughCut.job = r.job;
         fillRough(box);
       }) }, "Build into new Resolve project"),
-      h("button", { class: "btn", disabled: running ? true : null,
+      h("button", { class: "btn", disabled: running || !valid ? true : null,
         title: "Adds a new timeline to the Resolve project that is open now (it must be an Auto-Clipper project). Existing timelines and media are not changed.",
         onclick: action(async () => {
           r.job = await api("/api/rough-cut/build", { cut_id: r.cut_id, mode: "add_timeline" });
+          state.roughCut.job = r.job;
           fillRough(box);
         }) }, "Add to open Auto-Clipper project"),
       openBtn("Open report.md", r.report_path), openBtn("Open folder", r.cut_dir),
       h("span", { class: "muted small" }, "New project: save and close your Resolve project and leave the Project Manager open first. ",
-        "Add to open project: keep the Auto-Clipper project you created earlier open.")),
-    job && job.cut_id === r.cut_id ? resolveJobBox(job, box) : null);
+        "Add to open project: keep the Auto-Clipper project you created earlier open.")));
+}
+
+async function loadRoughSaved(box) {
+  state.roughCut.saved = (await api("/api/rough-cut/saved")).cuts;
+  if (box.isConnected) fillRough(box);
+}
+
+function roughSavedCuts(box) {
+  const rc = state.roughCut;
+  const job = rc.job;
+  const running = job && (job.state === "running" || job.state === "preparing");
+  if (running && (job.kind === "rough_cut" || job.kind === "rough_cut_batch")) pollRough(box);
+  const cuts = rc.saved || [];
+  return h("div", null,
+    h("h3", null, "3. Saved cuts"),
+    h("div", { class: "row" },
+      h("span", { class: "muted small" }, rc.saved === null ? "Loading saved cuts…" : `${cuts.length} saved cut(s)`),
+      h("button", { class: "btn small", onclick: action(() => loadRoughSaved(box)) }, "Refresh")),
+    cuts.length ? h("table", { class: "t" },
+      h("thead", null, h("tr", null, ["Select", "Title", "Cut ID", "Saved", "Clips", "Status", "Build"].map((x) => h("th", null, x)))),
+      h("tbody", null, cuts.map((cut) => h("tr", null,
+        h("td", null, h("input", { type: "checkbox", checked: rc.selected.has(cut.cut_id) ? true : null,
+          disabled: !cut.valid || running ? true : null,
+          onchange: (ev) => { if (ev.target.checked) rc.selected.add(cut.cut_id); else rc.selected.delete(cut.cut_id); } })),
+        h("td", null, cut.title), h("td", { class: "mono small" }, cut.cut_id),
+        h("td", { class: "small" }, cut.saved_at ? cut.saved_at.replace("T", " ").slice(0, 19) : "—"),
+        h("td", null, cut.clip_count == null ? "—" : cut.clip_count),
+        h("td", { class: cut.valid ? "good-text small" : "warn-text small" }, cut.valid ? "Current" : cut.reason),
+        h("td", null,
+          h("button", { class: "btn small primary", disabled: !cut.valid || running ? true : null,
+            onclick: action(async () => {
+              rc.job = await api("/api/rough-cut/build", { cut_id: cut.cut_id });
+              fillRough(box);
+            }) }, "Build into new project"),
+          h("button", { class: "btn small", disabled: !cut.valid || running ? true : null,
+            onclick: action(async () => {
+              rc.job = await api("/api/rough-cut/build", { cut_id: cut.cut_id, mode: "add_timeline" });
+              fillRough(box);
+            }) }, "Add to open Auto-Clipper project")))))) : null,
+    cuts.some((cut) => cut.valid) ? h("div", { class: "row resolve-go" },
+      h("button", { class: "btn primary", disabled: running ? true : null, onclick: action(async () => {
+        const ids = cuts.filter((cut) => cut.valid && rc.selected.has(cut.cut_id)).map((cut) => cut.cut_id);
+        if (!ids.length) throw new Error("Tick at least one current cut to build");
+        rc.job = await api("/api/rough-cut/build-batch", { cut_ids: ids });
+        fillRough(box);
+      }) }, "Build selected into open Auto-Clipper project")) : null,
+    job && job.kind === "rough_cut_batch" ? batchJobBox(job) :
+      job && job.kind === "rough_cut" ? resolveJobBox(job, box) : null);
 }
 
 function fillRough(box) {
@@ -1199,12 +1271,14 @@ function fillRough(box) {
     h("div", { class: "row" },
       h("button", { class: "btn primary", onclick: action(async () => {
         rc.result = await api("/api/rough-cut/import", { ...roughBody(), text: answer.value });
+        await loadRoughSaved(box);
         toast(rc.result.bulk ? `${rc.result.saved.length} cut(s) saved, ${rc.result.rejected.length} rejected`
           : rc.result.ok ? "Rough cut validated and saved" : "Rough cut rejected — see the problems below", rc.result.ok ? "ok" : "warn");
         fillRough(box);
       }) }, "Validate answer"),
       h("span", { class: "muted small" }, "Every clip is checked against the transcript and verified footage. Any problem saves nothing.")),
-    roughResult(rc.result, box));
+    roughResult(rc.result, box),
+    roughSavedCuts(box));
 }
 
 function roughCutPanel() {
@@ -1237,6 +1311,11 @@ function roughCutPanel() {
         }) }, "Download prompt"),
         h("span", { class: "muted small" }, "Paste it into a fresh ChatGPT or Claude chat. Keep the same brief when validating."))));
   fillRough(box);
+  Promise.all([api("/api/rough-cut/saved"), api("/api/resolve/status")]).then(([saved, job]) => {
+    rc.saved = saved.cuts;
+    rc.job = job;
+    if (box.isConnected) fillRough(box);
+  }).catch((e) => toast(e.message, "error"));
   return box;
 }
 
