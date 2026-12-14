@@ -105,6 +105,7 @@ class App:
         self._est_cache = {}
         self._resolve_lock = threading.Lock()
         self._resolve_job = {"state": "idle"}
+        self._batch_cancel_requested = False
         self.builder_timeout = 1800  # seconds; a Resolve export of many segments can be slow
         self.builder_command = [sys.executable, "-m", "autoclipper.resolve_builder"]
         self._builder_proc = None
@@ -835,6 +836,52 @@ class App:
                 "excluded": rc.excluded_parts(context), "mics": mics,
                 "povs": [{"pov_id": pov.pov_id, "name": pov.name} for pov in snap.povs]}
 
+    def rough_cut_saved(self, _q=None):
+        """List saved cuts without creating folders or trusting their recorded validity."""
+        rc = _mod("rough_cut")
+        snap, _ = self._snapshot()
+        root = Path(snap.folder)
+        exports = root / "autoclipper_exports"
+        cuts_root = exports / rc.CUTS_DIR
+        if any(rc._is_link(path) for path in (root, exports, cuts_root)):
+            raise ApiError("Rough-cut folder is a link or junction", 409)
+        if not cuts_root.exists():
+            return {"cuts": []}
+        if not cuts_root.is_dir():
+            raise ApiError("Rough-cut folder is not a directory", 409)
+        try:
+            context = rc.prepare(snap)
+            context_error = None
+        except (OSError, ValueError) as exc:
+            context, context_error = None, f"Current session cannot be verified: {exc}"
+        rows = []
+        for path in sorted(cuts_root.iterdir(), key=lambda p: p.name, reverse=True):
+            if not rc._CUT_ID.fullmatch(path.name):
+                continue
+            row = {"cut_id": path.name, "title": path.name, "saved_at": None,
+                   "clip_count": None, "valid": False, "reason": None}
+            try:
+                _, manifest, record = rc.load_cut(cuts_root, path.name)
+                if not isinstance(record.get("clips"), list):
+                    raise ValueError(f"Rough cut {path.name} validation record is malformed. Import the answer again.")
+                row.update(title=record["title"] if isinstance(record.get("title"), str) else path.name,
+                           saved_at=record["saved_at"] if isinstance(record.get("saved_at"), str) else None,
+                           clip_count=len(record["clips"]))
+                _mod("resolve_builder").validate_manifest(manifest)
+                options = manifest["rough_cut"]
+                if context_error:
+                    row["reason"] = context_error
+                elif record.get("export_id") != rc.prompt_export_id(
+                        context, brief=options.get("brief"), target_seconds=options.get("target_seconds")):
+                    row["reason"] = ("The session, transcript, mic confirmations or recordings changed "
+                                     "since this cut was saved. Import a new answer.")
+                else:
+                    row["valid"] = True
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                row["reason"] = str(exc)
+            rows.append(row)
+        return {"cuts": rows}
+
     def rough_cut_import(self, body):
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
@@ -1006,25 +1053,48 @@ class App:
                 self._resolve_job = previous
             raise
         with self._resolve_lock:
+            self._batch_cancel_requested = False
             self._resolve_job = dict(job)
         threading.Thread(target=self._run_batch, args=(job,), daemon=True).start()
         return job
+
+    def rough_cut_cancel_batch(self, _body):
+        with self._resolve_lock:
+            if self._resolve_job.get("kind") != "rough_cut_batch" or self._resolve_job.get("state") != "running":
+                raise ApiError("No rough-cut batch is running", 409)
+            if not any(row["state"] == "queued" for row in self._resolve_job["cuts"]):
+                raise ApiError("No queued cuts remain to cancel", 409)
+            self._batch_cancel_requested = True
+            self._resolve_job.update(cancel_requested=True, phase="Cancelling after current cut")
+            return dict(self._resolve_job)
+
+    def _batch_start_cut(self, job, rows, row, index):
+        """Commit the next start under the same lock used to accept cancellation."""
+        with self._resolve_lock:
+            if self._batch_cancel_requested:
+                return False
+            row["state"] = "running"
+            self._resolve_job = {**job, "cuts": [dict(item) for item in rows],
+                                 "cancel_requested": False, "current": row["cut_id"],
+                                 "batch_position": f"Cut {index} of {len(rows)}", "phase": "Preparing build"}
+            return True
 
     def _run_batch(self, job):
         rows = job["cuts"]
 
         def publish(**extra):
             with self._resolve_lock:
-                self._resolve_job = {**job, "cuts": [dict(r) for r in rows], **extra}
+                self._resolve_job = {**job, "cuts": [dict(r) for r in rows],
+                                     "cancel_requested": self._batch_cancel_requested, **extra}
 
         stop_reason = None
         for index, row in enumerate(rows, 1):
             if stop_reason:
                 row.update(state="not_started", error=stop_reason)
                 continue
-            row["state"] = "running"
-            publish(current=row["cut_id"], batch_position=f"Cut {index} of {len(rows)}",
-                    phase="Preparing build")
+            if not self._batch_start_cut(job, rows, row, index):
+                row.update(state="cancelled", error="Cancelled before this cut started")
+                continue
             try:
                 single = self._rough_build_job(row["cut_id"], True)
                 outcome = self._execute_builder(single)
@@ -1044,10 +1114,13 @@ class App:
                 row.update(state="failed", error=f"{type(exc).__name__}: {exc}")
         failed = [r for r in rows if r["state"] == "failed"]
         skipped = [r for r in rows if r["state"] == "not_started"]
-        added = len(rows) - len(failed) - len(skipped)
+        cancelled = [r for r in rows if r["state"] == "cancelled"]
+        added = len(rows) - len(failed) - len(skipped) - len(cancelled)
         summary = (f"Batch: {added} added, {len(failed)} failed" + (f", {len(skipped)} not started" if skipped else "")
+                   + (f", {len(cancelled)} cancelled" if cancelled else "")
                    + (". " + stop_reason if stop_reason else "."))
-        publish(state="failed" if failed or skipped else "done", current=None, phase=None,
+        publish(state="failed" if failed or skipped else "cancelled" if cancelled else "done",
+                current=None, phase=None,
                 batch_position=None, summary=summary,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 **({"error": summary} if failed or skipped else {}))
@@ -1117,7 +1190,10 @@ class App:
                         last_phase = phases[-1]
                         with self._resolve_lock:
                             if self._resolve_job.get("state") == "running":
-                                self._resolve_job["phase"] = last_phase
+                                self._resolve_job["phase"] = (
+                                    "Cancelling after current cut"
+                                    if self._resolve_job.get("kind") == "rough_cut_batch"
+                                    and self._batch_cancel_requested else last_phase)
                     if time.monotonic() >= deadline:
                         raise
         except subprocess.TimeoutExpired:
@@ -1357,6 +1433,7 @@ GET_ROUTES = {
     "/api/export/info": "export_info",
     "/api/resolve/preview": "resolve_preview",
     "/api/resolve/status": "resolve_status",
+    "/api/rough-cut/saved": "rough_cut_saved",
     "/api/director/scratches": "director_scratches",
     "/api/director/state": "director_state",
     "/api/director/plan-preview": "director_plan_preview",
@@ -1383,6 +1460,7 @@ POST_ROUTES = {
     "/api/rough-cut/import": "rough_cut_import",
     "/api/rough-cut/build": "rough_cut_build",
     "/api/rough-cut/build-batch": "rough_cut_build_batch",
+    "/api/rough-cut/cancel-batch": "rough_cut_cancel_batch",
     "/api/director/open": "director_open",
     "/api/director/export": "director_export",
     "/api/director/import": "director_import",

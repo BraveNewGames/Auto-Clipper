@@ -176,10 +176,16 @@ new Resolve project. It uses manual copy and paste only, with no API calls.
    reason, because Resolve may be hung or hold a partial timeline. A pasted answer that cannot be
    parsed as JSON is never dropped silently: the answers found and parsed are counted and the
    unparsed one is listed as rejected. The batch runs in the Auto-Clipper server, so closing the
-   browser tab does not stop it. **Known limit: a running batch cannot be cancelled** (deferred);
-   it stops only when it finishes, hits a timeout, or the Auto-Clipper server exits.
+   browser tab does not stop it. You can request cancellation while cuts remain queued; the
+   current cut finishes normally and the queued cuts are marked cancelled. A batch also stops
+   after a timeout or when the Auto-Clipper server exits.
 
 Rough cuts never change `session.json`.
+The Rough cut panel lists previously saved cuts with their saved time, clip count, and current
+validity. A cut whose verified session inputs changed shows the reason and cannot be built. Build
+one current cut from its row, or select several for the existing sequential add-timeline batch.
+During a batch, **Cancel after current cut** lets the active Resolve build finish normally, then
+marks the remaining cuts cancelled; it does not interrupt Resolve in the middle of a cut.
 
 ## Director notes to AI edit
 
