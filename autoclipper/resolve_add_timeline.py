@@ -112,7 +112,7 @@ def find_reference(folder, path, track, fps):
     return None
 
 
-def build_into_open_project(manifest, resolve, manager, media, slates, timeline_base):
+def build_into_open_project(manifest, resolve, manager, media, slates, timeline_base, progress=None):
     """Create the timeline, verify only it, and return the readback. Raises on any failure."""
     fps = manifest["fps"]
     project, project_name = require_owned_open_project(manager)
@@ -163,6 +163,8 @@ def build_into_open_project(manifest, resolve, manager, media, slates, timeline_
         timeline = require(pool.CreateEmptyTimeline(timeline_name, START_TIMECODE), "Could not create the timeline")
         created["timeline"] = timeline
         require(Fraction(timeline.GetSettings()["timelineFrameRate"]) == fps, "New timeline rate differs")
+        if progress:
+            progress("Importing media")
         clips.update(import_sources(pool, to_import, fps, created=created["clips"]))
         if reference_import:
             folder = reference_folder
@@ -184,21 +186,34 @@ def build_into_open_project(manifest, resolve, manager, media, slates, timeline_
                     "Could not label stereo GROUP REFERENCE AUDIO track")
             require(timeline.SetTrackEnable("audio", 2, True) and timeline.GetIsTrackEnabled("audio", 2),
                     "Could not enable GROUP REFERENCE AUDIO track")
+        multicam_total = sum(bool(segment["angles"]) for segment in segments)
+        multicam_index = 0
         for segment, multicam_name in zip(segments, names):
             if segment["angles"]:
+                multicam_index += 1
+                if progress:
+                    progress(f"Building multicam {multicam_index} of {multicam_total}")
                 build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps,
-                              created=created["clips"])
+                              created=created["clips"], progress=progress)
                 append_reference(pool, timeline, segment, reference_clips)
             elif segment.get("kind") == "placeholder":
+                if progress:
+                    progress("Placing clips")
                 build_placeholder(project, pool, timeline, segment, slates[segment["segment_id"]],
                                   created=created["clips"])
         source_frames = multicam_source_frames(clips)
+        if progress:
+            progress("Exporting FCPXML for verification")
         read_export(timeline, segments, names, slates, resolve=resolve, fps=fps, source_frames=source_frames)
         require(still_active(), "The open project is no longer active")
+        if progress:
+            progress("Saving project")
         require(manager.SaveProject(), f"Could not save {project_name}")
         require(still_active(), "The open project changed after saving")
 
         # Read back only the new timeline; everything else must be exactly as before.
+        if progress:
+            progress("Checking saved timeline")
         after = list_timelines(project)
         new_id = timeline.GetUniqueId()
         require(after[:len(before_timelines)] == before_timelines and len(after) == len(before_timelines) + 1
@@ -277,7 +292,7 @@ def clips_below(folder, depth=0):
     return rows
 
 
-def add_timeline_to_open_project(manifest, timeline_base):
+def add_timeline_to_open_project(manifest, timeline_base, *, progress=None):
     """Entry point used by resolve_builder.build_export(add_to_open=True)."""
     if not is_rough_cut(manifest):
         raise ValueError("Adding to the open project is only available for AI rough cuts")
@@ -296,5 +311,7 @@ def add_timeline_to_open_project(manifest, timeline_base):
     resolve = require(DaVinciResolveScript.scriptapp("Resolve"), "Resolve is unavailable")
     manager = require(resolve.GetProjectManager(), "Resolve project manager is unavailable")
     base = safe_timeline_name(timeline_base or manifest["rough_cut"].get("title") or manifest["session_id"])
-    result = build_into_open_project(manifest, resolve, manager, media, slates, base[:MAX_NAME].strip() or safe_timeline_name(manifest["session_id"]) or "Rough cut")
+    result = build_into_open_project(manifest, resolve, manager, media, slates,
+                                     base[:MAX_NAME].strip() or safe_timeline_name(manifest["session_id"]) or "Rough cut",
+                                     progress=progress)
     return result

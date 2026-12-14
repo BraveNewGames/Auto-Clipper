@@ -127,6 +127,9 @@ new Resolve project. It uses manual copy and paste only, with no API calls.
    JSON answer format, and an **export ID** that fingerprints the session, transcript and verified
    recordings. Recordings that are not verified (for example, a mic that is not confirmed) are left
    out; confirm their mics in the panel and copy the prompt again.
+   The prompt asks for `pov: null` and `audio_pov: null` by default, giving the editor all covering
+   cameras and their switchable owner mics. A fixed view or mic is requested only when the brief
+   explicitly calls for one; explicit POV IDs remain valid.
 2. Paste the answer and **Validate answer**. Every clip must be anchored to transcript line IDs, an
    existing suggestion ID, or exact frames with a matching timecode. Pads are 0–10 s. Quotes must be
    verbatim from a line inside the clip. The chosen POV (or, for `pov: null`, any camera) and the
@@ -141,6 +144,8 @@ new Resolve project. It uses manual copy and paste only, with no API calls.
    unless a fixed `audio_pov` is chosen, and labelled slates for placeholders. The
    **GROUP REFERENCE AUDIO** track uses one POV's verified Track1 mix for the whole cut where it is
    covered, even under a fixed single-POV clip.
+   The job box shows the current build phase while the server polls Resolve; bulk builds also show
+   the current cut number. The phases are status messages, not a percentage estimate.
 4. **Add to open Auto-Clipper project** (opt-in) adds the cut as a **new timeline** to the Resolve
    project that is open now, so you do not have to return to the Project Manager. It runs only if the
    open project's name is `AutoClipper Export <session id> <timestamp>` (a project an Auto-Clipper

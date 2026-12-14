@@ -334,7 +334,8 @@ def multicam_source_frames(clips):
     return {path: int(clip.GetClipProperty("Frames")) for path, clip in clips.items()}
 
 
-def build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps, created=None):
+def build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps, created=None,
+                  progress=None):
     sources = []
     source_frames = {}
     for angle in segment["angles"]:
@@ -388,6 +389,8 @@ def build_segment(resolve, project, pool, timeline, segment, multicam_name, clip
     offset = segment["record_start_frame"]
     record = timeline.GetStartFrame() + offset
     audio = segment.get("audio_angle")
+    if progress:
+        progress("Placing clips")
     append_clip(pool, multicam, lead, lead + length, record, 1, with_audio=audio is None)
     if audio is not None:
         source = clips[Path(audio["mp4_path"]).resolve()]
@@ -680,7 +683,8 @@ def _read_export(timeline, segments, names, placeholders, resolve, fps, source_f
     return rows
 
 
-def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=False, timeline_name=None):
+def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=False, timeline_name=None,
+                 progress=None):
     """Return the plan or a structured readback of the saved and reopened export.
 
     add_to_open (rough cuts only) adds a timeline to the open Auto-Clipper project instead of creating one.
@@ -702,7 +706,7 @@ def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=Fals
     if add_to_open:
         from .resolve_add_timeline import add_timeline_to_open_project
 
-        result = add_timeline_to_open_project(manifest, timeline_name)
+        result = add_timeline_to_open_project(manifest, timeline_name, progress=progress)
         result["warnings"] = warnings
         result["limitations"] = [
             "Added to the open project and verified from the live project after saving; it was not closed or reopened.",
@@ -745,6 +749,8 @@ def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=Fals
     pool = require(project.GetMediaPool(), "Export media pool is unavailable")
     timeline = require(pool.CreateEmptyTimeline(session, START_TIMECODE), "Could not create export timeline")
     require(Fraction(timeline.GetSettings()["timelineFrameRate"]) == fps, "Export timeline rate differs")
+    if progress:
+        progress("Importing media")
     clips = import_sources(pool, media, fps)
     segments = manifest["segments"]
     reference_clips = (import_reference_sources(pool, segments, clips, fps)
@@ -759,20 +765,34 @@ def build_export(manifest, *, dry_run=False, project_name=None, add_to_open=Fals
                 and timeline.GetIsTrackEnabled("audio", 2),
                 "Could not enable GROUP REFERENCE AUDIO track")
     names = [f"{index:03d} {segment['segment_id']}" for index, segment in enumerate(segments, 1)]
+    multicam_total = sum(bool(segment["angles"]) for segment in segments)
+    multicam_index = 0
     for segment, multicam_name in zip(segments, names):
         if segment["angles"]:
-            build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps)
+            multicam_index += 1
+            if progress:
+                progress(f"Building multicam {multicam_index} of {multicam_total}")
+            build_segment(resolve, project, pool, timeline, segment, multicam_name, clips, fps,
+                          progress=progress)
             append_reference(pool, timeline, segment, reference_clips)
         elif segment.get("kind") == "placeholder":
+            if progress:
+                progress("Placing clips")
             build_placeholder(project, pool, timeline, segment, slates[segment["segment_id"]])
     source_frames = multicam_source_frames(clips)
+    if progress:
+        progress("Exporting FCPXML for verification")
     read_export(timeline, segments, names, slates, resolve=resolve, fps=fps, source_frames=source_frames)
     require(project_is_active(manager, project, name, project_id=project_id), "Export project is no longer active")
+    if progress:
+        progress("Saving project")
     require(manager.SaveProject(), f"Could not save {name}")
     require(project_is_active(manager, project, name, project_id=project_id), "Export project changed before reload")
     require(manager.CloseProject(project), f"Saved {name}, but could not close it for verification")
     if director:
         require_director_project_manager(manager)
+    if progress:
+        progress("Reopening and checking")
     reopened = require(manager.LoadProject(name), f"Saved {name}, but could not reopen it for verification")
     if director:
         require(reopened.GetUniqueId() == project_id, "Reopened Director project ID differs")
@@ -845,13 +865,23 @@ def main(argv=None):
                       help="Approved Resolve window only. Save and close the active owner project first.")
     parser.add_argument("--result-file", type=Path,
                         help="Also write the JSON result to this new file (for callers such as the UI)")
+    parser.add_argument("--progress-file", type=Path, help="Write build phases for the UI")
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         if args.result_file is not None and args.result_file.exists():
             raise ValueError(f"Result file already exists: {args.result_file}")
+        def progress(phase):
+            if args.progress_file is not None:
+                try:
+                    with args.progress_file.open("a", encoding="utf-8") as stream:
+                        stream.write(phase + "\n")
+                except OSError:
+                    pass  # Display status must not change the build outcome.
+
         result = build_export(manifest, dry_run=args.dry_run, project_name=args.project,
-                              add_to_open=args.add_to_open, timeline_name=args.timeline_name)
+                              add_to_open=args.add_to_open, timeline_name=args.timeline_name,
+                              progress=progress if args.progress_file is not None else None)
         if args.result_file is not None:
             from .store import _write_json
             _write_json(args.result_file, result)

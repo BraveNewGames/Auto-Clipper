@@ -943,7 +943,8 @@ function resolveJobBox(job, box) {
   if (job.state === "running") {
     return h("div", { class: "resolve-job" }, h("b", null, "Exporting to Resolve… "),
       (job.mode === "add_timeline" ? `adding a timeline to ${job.project}.` : `creating project “${job.project}”.`) +
-      " Do not touch Resolve until this finishes.", links);
+      " Do not touch Resolve until this finishes.",
+      job.phase ? h("div", { class: "small" }, job.phase) : null, links);
   }
   if (job.state === "done") {
     const rb = job.readback || {};
@@ -1098,7 +1099,9 @@ function batchJobBox(job) {
     ? h("b", null, batchSummary(job) + ". Adding cuts to the open Resolve project one at a time; do not touch Resolve until this finishes.")
     : h("b", { class: job.state === "done" ? "good-text" : "bad-text" }, (job.summary || batchSummary(job)));
   return h("div", { class: "resolve-job " + (job.state === "done" ? "ok" : job.state === "failed" ? "bad" : "") },
-    head, h("table", { class: "t" }, h("thead", null, h("tr", null, ["Cut", "Cut ID", "Result", "Detail", ""].map((x) => h("th", null, x)))),
+    head, running && (job.batch_position || job.phase)
+      ? h("div", { class: "small" }, [job.batch_position, job.phase].filter(Boolean).join(" · ")) : null,
+    h("table", { class: "t" }, h("thead", null, h("tr", null, ["Cut", "Cut ID", "Result", "Detail", ""].map((x) => h("th", null, x)))),
       h("tbody", null, rows)));
 }
 

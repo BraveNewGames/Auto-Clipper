@@ -232,6 +232,7 @@ class TestResolveExportApi(ResolveApiCase):
         self.call("/api/resolve/export", {})
         job = self.wait_job()
         self.assertEqual((job["state"], job["error"]), ("failed", message))
+        self.assertIsNone(job["phase"])
         self.assertFalse(Path(job["out_dir"], "readback.json").exists())
 
     def test_missing_result_file_is_a_failure(self):
@@ -265,9 +266,10 @@ class TestResolveExportApi(ResolveApiCase):
         args, kwargs = popen.call_args
         self.assertEqual(args[0], [sys.executable, "-m", "autoclipper.resolve_builder", str(manifest),
                                    "--execute", "--project", "AutoClipper Export s 20260101-000000",
-                                   "--result-file", str(result)])
+                                   "--result-file", str(result), "--progress-file", str(result.with_suffix(".progress"))])
         self.assertEqual(Path(kwargs["cwd"]), ROOT)
-        popen.return_value.communicate.assert_called_once_with(timeout=self.app.builder_timeout)
+        popen.return_value.communicate.assert_called_once()
+        self.assertLessEqual(popen.return_value.communicate.call_args.kwargs["timeout"], 0.5)
         self.assertIsNone(self.app._builder_proc)
 
     def test_builder_child_is_killed_on_timeout_and_stopped_on_exit(self):
