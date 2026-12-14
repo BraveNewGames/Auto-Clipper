@@ -10,3 +10,10 @@ Project Settings are the source of truth for agent and model defaults. The owner
 - Other per-task model overrides are owner choices. Existing sessions may retain older rules; new sessions use the current project settings and rules.
 
 Approval settings for agent tools do not replace the owner's scope, merge or release gates.
+
+## Worktree setup
+
+- Set the default base branch to `master`.
+- Keep the current `postCreate` setting; add install steps only for verified dependencies.
+- Never symlink or copy `SampleData/`. Do not add `.env` or `.worktreeinclude` wildcards for local files such as `.env.local` and `*.local.json`, which could spread secrets.
+- Change only confirmed fields in Project Settings; do not overwrite the whole project config.
