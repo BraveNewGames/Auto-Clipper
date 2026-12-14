@@ -103,7 +103,7 @@ _EXAMPLE = {
          "quotes": [{"line": "<line id>", "text": "<verbatim transcript text>"}],
          "why": "<editorial reason>"},
         {"id": "C02", "kind": "source", "title": "<title>", "suggestion_id": "<suggestion id>",
-         "pov": "<pov id>", "audio_pov": None, "why": "<editorial reason>"},
+         "pov": None, "audio_pov": None, "why": "<editorial reason>"},
         {"id": "P01", "kind": "placeholder", "title": "<missing beat or title card>", "seconds": 3},
     ],
 }
@@ -246,10 +246,12 @@ RULES
   You may also add suggestion_id to (a) or (c) to credit the suggestion that inspired a clip.
 - quotes: at least one verbatim quote ({{"line", "text"}}) from inside the clip, unless anchored by (b).
   Copy the text exactly from the transcript. Never invent line ids, quotes, POV ids or suggestion ids.
-- pov: null (recommended) = multicam of every camera covering the clip, switched later by the editor;
-  or one pov id from COVERAGE that has verified video for the WHOLE clip including pads.
-- audio_pov: null (recommended) = each angle's own mic, switching with the angle;
-  or one pov id whose own mic covers the WHOLE clip. The group conversation is added automatically.
+- pov: use null by default so the editor gets every camera covering the clip in a switchable multicam.
+  Use one pov id from COVERAGE ONLY when the editorial brief explicitly asks for that player's view;
+  that camera must have verified video for the WHOLE clip including pads.
+- audio_pov: use null by default so each angle's own mic switches with the angle. Use one pov id
+  ONLY when the editorial brief explicitly asks for a fixed mic; that mic must cover the WHOLE clip.
+  The group conversation is added automatically.
 - Clips: {MIN_CLIP_SECONDS}-{MAX_CLIP_SECONDS} s each; at most {MAX_CLIPS} entries and {MAX_TOTAL_SECONDS} s in total;
   at least {MIN_SOURCE_CLIPS} source clips. Use a placeholder ({MIN_CLIP_SECONDS}-{MAX_PLACEHOLDER_SECONDS} s) only for a beat that
   must be filmed or a title card; it becomes a labelled slate.
