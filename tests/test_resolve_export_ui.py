@@ -232,6 +232,7 @@ class TestResolveExportApi(ResolveApiCase):
         self.call("/api/resolve/export", {})
         job = self.wait_job()
         self.assertEqual((job["state"], job["error"]), ("failed", message))
+        self.assertIsNone(job["phase"])
         self.assertFalse(Path(job["out_dir"], "readback.json").exists())
 
     def test_missing_result_file_is_a_failure(self):

@@ -1047,14 +1047,16 @@ class App:
         added = len(rows) - len(failed) - len(skipped)
         summary = (f"Batch: {added} added, {len(failed)} failed" + (f", {len(skipped)} not started" if skipped else "")
                    + (". " + stop_reason if stop_reason else "."))
-        publish(state="failed" if failed or skipped else "done", current=None, summary=summary,
+        publish(state="failed" if failed or skipped else "done", current=None, phase=None,
+                batch_position=None, summary=summary,
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 **({"error": summary} if failed or skipped else {}))
 
     def _run_resolve_job(self, job):
         result = self._execute_builder(job)
         with self._resolve_lock:
-            self._resolve_job = {**job, **result, "finished_at": datetime.now(timezone.utc).isoformat()}
+            self._resolve_job = {**job, **result, "phase": None,
+                                 "finished_at": datetime.now(timezone.utc).isoformat()}
 
     def _execute_builder(self, job):
         result = {"state": "failed"}

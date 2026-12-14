@@ -473,6 +473,7 @@ class RoughCutApiTests(unittest.TestCase):
         gate.set()
         done = self.wait_job()
         self.assertEqual(done["state"], "done")
+        self.assertIsNone(done["phase"])
         manifest_path, project, result_path = calls[0]
         self.assertEqual(manifest_path, cuts / saved["cut_id"] / "manifest.json")
         self.assertEqual(result_path.parent.parent, cuts / saved["cut_id"])
@@ -690,6 +691,8 @@ class RoughCutApiTests(unittest.TestCase):
         gate.set()
         done = self.wait_batch()
         self.assertEqual(done["state"], "done", done)
+        self.assertIsNone(done["phase"])
+        self.assertIsNone(done["batch_position"])
         self.assertEqual([c["state"] for c in done["cuts"]], ["done"] * 3)
         self.assertEqual([c[0] for c in calls], ids)  # in the order chosen, one at a time
         names = [c["timeline"] for c in done["cuts"]]
@@ -706,6 +709,8 @@ class RoughCutApiTests(unittest.TestCase):
         self.assertEqual([c["state"] for c in done["cuts"]], ["done", "failed", "done"])
         self.assertIn("Resolve refused this cut", done["cuts"][1]["error"])
         self.assertEqual(done["state"], "failed")
+        self.assertIsNone(done["phase"])
+        self.assertIsNone(done["batch_position"])
         self.assertEqual(done["summary"], "Batch: 2 added, 1 failed.")
 
     def test_a_builder_timeout_stops_the_batch_and_marks_the_rest_not_started(self):
