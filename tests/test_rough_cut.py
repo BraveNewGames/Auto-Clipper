@@ -769,6 +769,54 @@ class RoughCutApiTests(unittest.TestCase):
         self.assertIsNone(done["phase"])
         self.call("/api/rough-cut/cancel-batch", {}, expect=409)
 
+    def test_cancel_between_cuts_wins_before_next_start(self):
+        ids = self.import_three()
+        calls = self.stub_batch_builder()
+        before_start, release = threading.Event(), threading.Event()
+        start = self.app._batch_start_cut
+
+        def pause_before_start(job, rows, row, index):
+            if index == 2:
+                before_start.set()
+                release.wait(10)
+            return start(job, rows, row, index)
+
+        self.app._batch_start_cut = pause_before_start
+        self.call("/api/rough-cut/build-batch", {"cut_ids": ids})
+        try:
+            self.assertTrue(before_start.wait(10))
+            cancelling = self.call("/api/rough-cut/cancel-batch", {})
+            self.assertEqual(cancelling["phase"], "Cancelling after current cut")
+        finally:
+            release.set()
+        done = self.wait_batch()
+        self.assertEqual([call[0] for call in calls], ids[:1])
+        self.assertEqual([cut["state"] for cut in done["cuts"]], ["done", "cancelled", "cancelled"])
+        self.assertEqual(done["state"], "cancelled")
+
+    def test_cancel_during_final_cut_is_rejected(self):
+        cut_id = self.import_three()[0]
+        entered, release = threading.Event(), threading.Event()
+
+        def run(manifest_path, project, result_path, extra_args=None):
+            entered.set()
+            release.wait(10)
+            result_path.write_text(json.dumps({"timeline": extra_args[2]}), encoding="utf-8")
+            return 0, "", ""
+
+        self.app.run_builder = run
+        self.call("/api/rough-cut/build-batch", {"cut_ids": [cut_id]})
+        try:
+            self.assertTrue(entered.wait(10))
+            rejected = self.call("/api/rough-cut/cancel-batch", {}, expect=409)
+            self.assertIn("No queued cuts remain", rejected["error"])
+            self.assertFalse(self.call("/api/resolve/status").get("cancel_requested", False))
+        finally:
+            release.set()
+        done = self.wait_batch()
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(done["cuts"][0]["state"], "done")
+
     def test_a_builder_timeout_stops_the_batch_and_marks_the_rest_not_started(self):
         import subprocess
         ids = self.import_three()

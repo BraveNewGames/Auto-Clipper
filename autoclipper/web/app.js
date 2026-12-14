@@ -1116,11 +1116,13 @@ function batchJobBox(job) {
   return h("div", { class: "resolve-job " + (job.state === "done" ? "ok" : job.state === "failed" ? "bad" : "") },
     head, running && (job.batch_position || job.phase)
       ? h("div", { class: "small" }, [job.batch_position, job.phase].filter(Boolean).join(" · ")) : null,
-    running ? h("button", { class: "btn small", disabled: job.cancel_requested ? true : null,
+    running ? h("button", { class: "btn small",
+      disabled: job.cancel_requested || !(job.cuts || []).some((cut) => cut.state === "queued") ? true : null,
       onclick: action(async () => {
         state.roughCut.job = await api("/api/rough-cut/cancel-batch", {});
         render();
-      }) }, job.cancel_requested ? "Cancelling after current cut" : "Cancel after current cut") : null,
+      }) }, job.cancel_requested ? "Cancelling after current cut" :
+        (job.cuts || []).some((cut) => cut.state === "queued") ? "Cancel after current cut" : "No queued cuts to cancel") : null,
     h("table", { class: "t" }, h("thead", null, h("tr", null, ["Cut", "Cut ID", "Result", "Detail", ""].map((x) => h("th", null, x)))),
       h("tbody", null, rows)));
 }

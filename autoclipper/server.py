@@ -1062,9 +1062,22 @@ class App:
         with self._resolve_lock:
             if self._resolve_job.get("kind") != "rough_cut_batch" or self._resolve_job.get("state") != "running":
                 raise ApiError("No rough-cut batch is running", 409)
+            if not any(row["state"] == "queued" for row in self._resolve_job["cuts"]):
+                raise ApiError("No queued cuts remain to cancel", 409)
             self._batch_cancel_requested = True
             self._resolve_job.update(cancel_requested=True, phase="Cancelling after current cut")
             return dict(self._resolve_job)
+
+    def _batch_start_cut(self, job, rows, row, index):
+        """Commit the next start under the same lock used to accept cancellation."""
+        with self._resolve_lock:
+            if self._batch_cancel_requested:
+                return False
+            row["state"] = "running"
+            self._resolve_job = {**job, "cuts": [dict(item) for item in rows],
+                                 "cancel_requested": False, "current": row["cut_id"],
+                                 "batch_position": f"Cut {index} of {len(rows)}", "phase": "Preparing build"}
+            return True
 
     def _run_batch(self, job):
         rows = job["cuts"]
@@ -1079,14 +1092,9 @@ class App:
             if stop_reason:
                 row.update(state="not_started", error=stop_reason)
                 continue
-            with self._resolve_lock:
-                cancel = self._batch_cancel_requested
-            if cancel:
+            if not self._batch_start_cut(job, rows, row, index):
                 row.update(state="cancelled", error="Cancelled before this cut started")
                 continue
-            row["state"] = "running"
-            publish(current=row["cut_id"], batch_position=f"Cut {index} of {len(rows)}",
-                    phase="Preparing build")
             try:
                 single = self._rough_build_job(row["cut_id"], True)
                 outcome = self._execute_builder(single)
