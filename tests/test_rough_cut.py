@@ -89,6 +89,11 @@ class RoughCutCoreTests(unittest.TestCase):
                      '"bravo" (Bravo): video + own mic verified during 00:00:05.000-00:00:15.000',
                      "claude-01 [keep] 00:00:10.500-00:00:14.000", "charlie-1 (mp4_missing)", "Short and funny"):
             self.assertIn(text, prompt)
+        self.assertIn("pov: use null by default", prompt)
+        self.assertIn("ONLY when the editorial brief explicitly asks for that player's view", prompt)
+        self.assertIn("audio_pov: use null by default", prompt)
+        self.assertIn("ONLY when the editorial brief explicitly asks for a fixed mic", prompt)
+        self.assertNotIn('"pov": "<pov id>"', prompt)
         self.assertRegex(context["export_id"], r"^rc-[0-9a-f]{16}$")
         self.assertFalse((self.root / "session" / ".autoclipper").exists())
 
@@ -460,6 +465,7 @@ class RoughCutApiTests(unittest.TestCase):
         calls = self.stub_builder(gate)
         job = self.call("/api/rough-cut/build", {"cut_id": saved["cut_id"]})
         self.assertEqual(job["kind"], "rough_cut")
+        self.assertEqual(job["phase"], "Preparing build")
         self.assertRegex(job["project"], r"^AutoClipper Export synthetic-cut \d{8}-\d{6}$")
         busy = self.call("/api/rough-cut/build", {"cut_id": saved["cut_id"]}, expect=409)
         self.assertIn("already running", busy["error"])
@@ -507,8 +513,29 @@ class RoughCutApiTests(unittest.TestCase):
                                  extra_args=("--add-to-open", "--timeline-name", "T"))
         command = popen.call_args.args[0]
         self.assertNotIn("--project", command)
-        self.assertEqual(command[-6:], ["--execute", "--add-to-open", "--timeline-name", "T",
-                                        "--result-file", "r.json"])
+        self.assertEqual(command[-8:], ["--execute", "--add-to-open", "--timeline-name", "T",
+                                        "--result-file", "r.json", "--progress-file", "r.progress"])
+
+    def test_running_job_reports_child_phase(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as folder, patch("autoclipper.server.subprocess.Popen") as popen:
+            result_path = Path(folder) / "readback.json"
+            phase_path = result_path.with_suffix(".progress")
+
+            def communicate(timeout=None):
+                if not phase_path.exists():
+                    phase_path.write_text("Importing media\nBuilding multicam 1 of 2\n", encoding="utf-8")
+                    raise subprocess.TimeoutExpired("builder", timeout)
+                self.assertEqual(self.app.resolve_status()["phase"], "Building multicam 1 of 2")
+                return "", ""
+
+            popen.return_value.communicate.side_effect = communicate
+            popen.return_value.returncode = 0
+            with self.app._resolve_lock:
+                self.app._resolve_job = {"state": "running"}
+            self.app.run_builder(Path("m.json"), "scratch", result_path)
+            self.assertFalse(phase_path.exists())
 
     # ------------------------------------------------------------------ bulk import and batch build
     CUT_B = [GOOD_CLIPS[0], GOOD_CLIPS[2]]
@@ -657,6 +684,8 @@ class RoughCutApiTests(unittest.TestCase):
         calls = self.stub_batch_builder(gate=gate)
         job = self.call("/api/rough-cut/build-batch", {"cut_ids": ids})
         self.assertEqual(job["kind"], "rough_cut_batch")
+        running = self.call("/api/resolve/status")
+        self.assertEqual(running["batch_position"], "Cut 1 of 3")
         self.call("/api/rough-cut/build", {"cut_id": ids[0]}, expect=409)  # one job slot
         gate.set()
         done = self.wait_batch()

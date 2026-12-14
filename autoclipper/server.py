@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -793,7 +794,8 @@ class App:
                 _mod("store")._write_json(out / "manifest.json", manifest)
                 (out / "report.md").write_text(report, encoding="utf-8")
             job = {
-                "state": "running", "project": f"AutoClipper Export {manifest['session_id']} {stamp}",
+                "state": "running", "phase": "Preparing build",
+                "project": f"AutoClipper Export {manifest['session_id']} {stamp}",
                 "out_dir": str(out), "manifest_path": str(out / "manifest.json"),
                 "report_path": str(out / "report.md"), "started_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -959,7 +961,7 @@ class App:
             except (OSError, rc.RoughCutError) as exc:
                 raise ApiError(str(exc), 409)
         job = {
-            "state": "running", "kind": "rough_cut", "cut_id": folder.name,
+            "state": "running", "phase": "Preparing build", "kind": "rough_cut", "cut_id": folder.name,
             "project": f"AutoClipper Export {manifest['session_id']} {stamp}",
             "out_dir": str(out), "manifest_path": str(folder / "manifest.json"),
             "report_path": str(folder / "report.md"), "started_at": datetime.now(timezone.utc).isoformat(),
@@ -1016,12 +1018,13 @@ class App:
                 self._resolve_job = {**job, "cuts": [dict(r) for r in rows], **extra}
 
         stop_reason = None
-        for row in rows:
+        for index, row in enumerate(rows, 1):
             if stop_reason:
                 row.update(state="not_started", error=stop_reason)
                 continue
             row["state"] = "running"
-            publish(current=row["cut_id"])
+            publish(current=row["cut_id"], batch_position=f"Cut {index} of {len(rows)}",
+                    phase="Preparing build")
             try:
                 single = self._rough_build_job(row["cut_id"], True)
                 outcome = self._execute_builder(single)
@@ -1087,15 +1090,34 @@ class App:
             "Blackmagic Design" / "DaVinci Resolve" / "Support" / "Developer" / "Scripting" / "Modules"
         if modules.is_dir():
             env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), str(modules)]))
+        progress_path = result_path.with_suffix(".progress")
         proc = subprocess.Popen(
             [*self.builder_command, str(manifest_path), "--execute",
-             *(extra_args if extra_args else ("--project", project)), "--result-file", str(result_path)],
+             *(extra_args if extra_args else ("--project", project)), "--result-file", str(result_path),
+             "--progress-file", str(progress_path)],
             cwd=str(Path(__file__).resolve().parent.parent), env=env, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         with self._resolve_lock:
             self._builder_proc = proc
         try:
-            stdout, stderr = proc.communicate(timeout=self.builder_timeout)
+            deadline = time.monotonic() + self.builder_timeout
+            last_phase = None
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.5, max(0, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    try:
+                        phases = progress_path.read_text(encoding="utf-8").splitlines()
+                    except OSError:
+                        phases = []
+                    if phases and phases[-1] != last_phase:
+                        last_phase = phases[-1]
+                        with self._resolve_lock:
+                            if self._resolve_job.get("state") == "running":
+                                self._resolve_job["phase"] = last_phase
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
@@ -1103,6 +1125,10 @@ class App:
         finally:
             with self._resolve_lock:
                 self._builder_proc = None
+            try:
+                progress_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return proc.returncode, stdout, stderr
 
     def stop_builder(self):

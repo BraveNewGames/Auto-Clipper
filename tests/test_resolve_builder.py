@@ -370,6 +370,23 @@ class ResolveBuilderTests(unittest.TestCase):
             self.assertEqual([(angle["record_start"], angle["record_end"]) for angle in row["angles"]],
                              [(50, 650), (0, 500)])
 
+    def test_build_progress_follows_import_multicam_save_and_reopen(self):
+        sdk, manager, _, _, _ = fake_resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = make_manifest(root)
+            manifest["segments"] = manifest["segments"][:2]
+            for name in ("a1", "a2", "b1"):
+                (root / f"{name}.mp4").touch()
+            phases = []
+            with patch.dict(sys.modules, {"DaVinciResolveScript": sdk}):
+                build_export(manifest, progress=phases.append)
+            self.assertEqual(phases, ["Importing media", "Building multicam 1 of 2", "Placing clips",
+                                      "Building multicam 2 of 2", "Placing clips",
+                                      "Exporting FCPXML for verification", "Saving project",
+                                      "Reopening and checking"])
+            manager.SaveProject.assert_called_once()
+
     def test_hidden_angles_require_matching_parseable_export(self):
         for failure, message in (("angle", "Angle A differs"), ("parent", "Parent source start"),
                                  ("linked_audio", "Linked multicam audio range differs"), ("missing", "did not produce"), ("unparseable", "no element found")):
